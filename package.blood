@@ -1,0 +1,11 @@
+/// Pure Blood sans-I/O implementation of the MySQL / MariaDB Client/Server wire protocol v10:
+/// packet framing & multi-packet reassembly, length-encoded primitives, handshake & command packets,
+/// ColumnDefinition41, Text & Binary ResultSet rows, prepared statements, and session tracking.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "mysql_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

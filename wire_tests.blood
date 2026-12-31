@@ -1,0 +1,309 @@
+/// Unit tests and zero-allocation budget proofs for MySQL wire primitives,
+/// length-encoded integers/strings, NUL strings, packet framing, and multi-packet reassembly.
+namespace mysql_wire
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "fixed_width_le_integers_and_floats_roundtrip" {
+    let w: Writer = Writer.new()
+    w.write_u8(0xABu8)
+    w.write_i8(-42i8)
+    w.write_u16_le(0xBEEFu16)
+    w.write_i16_le(-12345i16)
+    w.write_u24_le(0x0012_3456u32)
+    w.write_i24_le(-1i32)
+    w.write_i24_le(-8_388_608i32)
+    w.write_i24_le(8_388_607i32)
+    w.write_i24_le(-100_000i32)
+    w.write_u32_le(0xDEAD_BEEFu32)
+    w.write_i32_le(-1_000_000_000i32)
+    w.write_u64_le(0xFEDC_BA98_7654_3210u64)
+    w.write_i64_le(-9_000_000_000_000_000_000i64)
+    w.write_f32_le(-12.5f32)
+    w.write_f64_le(32768.125)
+
+    let r: Reader = Reader.new(w.as_bytes())
+    assert r.read_u8()? == 0xABu8
+    assert r.read_i8()? == -42i8
+    assert r.read_u16_le()? == 0xBEEFu16
+    assert r.read_i16_le()? == -12345i16
+    assert r.read_u24_le()? == 0x0012_3456u32
+    assert r.read_i24_le()? == -1i32
+    assert r.read_i24_le()? == -8_388_608i32
+    assert r.read_i24_le()? == 8_388_607i32
+    assert r.read_i24_le()? == -100_000i32
+    assert r.read_u32_le()? == 0xDEAD_BEEFu32
+    assert r.read_i32_le()? == -1_000_000_000i32
+    assert r.read_u64_le()? == 0xFEDC_BA98_7654_3210u64
+    assert r.read_i64_le()? == -9_000_000_000_000_000_000i64
+    assert std.f32.to_bits(r.read_f32_le()?) == std.f32.to_bits(-12.5f32)
+    assert std.f64.to_bits(r.read_f64_le()?) == std.f64.to_bits(32768.125)
+    assert r.is_empty()
+}
+
+test "lenenc_int_boundaries_and_wire_vectors" {
+    let cases: [u64; 10] = [
+        0u64,
+        1u64,
+        250u64,
+        251u64,
+        65_535u64,
+        65_536u64,
+        16_777_215u64,
+        16_777_216u64,
+        0x0102_0304_0506_0708u64,
+        std.u64.MAX,
+    ]
+    let expected_sizes: [u64; 10] = [1u64, 1u64, 1u64, 3u64, 3u64, 4u64, 4u64, 9u64, 9u64, 9u64]
+
+    let w: Writer = Writer.new()
+    let i: u64 = 0u64
+    while i < 10u64 {
+        w.clear()
+        w.write_lenenc_int(cases[i])
+        assert w.len() == expected_sizes[i]
+        assert lenenc_int_size(cases[i]) == expected_sizes[i]
+        let r: Reader = Reader.new(w.as_bytes())
+        assert r.read_lenenc_int()? == cases[i]
+        assert r.is_empty()
+        i += 1u64
+    }
+
+    // Exact wire bytes for 251 (0xFC FB 00) and 65536 (0xFD 00 00 01)
+    w.clear()
+    w.write_lenenc_int(251u64)
+    assert bytes_eq(w.as_bytes(), [0xFCu8, 0xFBu8, 0x00u8])
+
+    w.clear()
+    w.write_lenenc_int(65_536u64)
+    assert bytes_eq(w.as_bytes(), [0xFDu8, 0x00u8, 0x00u8, 0x01u8])
+}
+
+test "lenenc_int_strict_rejection_of_null_ff_and_truncation" {
+    // 0xFB must fail UnexpectedNull on read_lenenc_int, return None on read_lenenc_int_opt
+    let r_null: Reader = Reader.new([0xFBu8])
+    let got_null: bool = try {
+        let _ = r_null.read_lenenc_int()?
+        false
+    } catch {
+        MysqlError.UnexpectedNull { offset: 0u64 } => true,
+        _ => ?,
+    }
+    assert got_null
+    let r_opt: Reader = Reader.new([0xFBu8])
+    assert r_opt.read_lenenc_int_opt()? is .None
+    assert r_opt.is_empty()
+
+    // 0xFF must fail InvalidLenencPrefix
+    let r_ff: Reader = Reader.new([0xFFu8])
+    let got_ff: bool = try {
+        let _ = r_ff.read_lenenc_int()?
+        false
+    } catch {
+        MysqlError.InvalidLenencPrefix { offset: 0u64, byte: 0xFFu8 } => true,
+        _ => ?,
+    }
+    assert got_ff
+
+    // Truncated 0xFC (needs 3), 0xFD (needs 4), 0xFE (needs 9)
+    let trunc_fc: Reader = Reader.new([0xFCu8, 0x01u8])
+    let e_fc: bool = try { let _ = trunc_fc.read_lenenc_int()?; false } catch {
+        MysqlError.UnexpectedEof { needed: 3u64, .. } => true,
+        _ => ?,
+    }
+    assert e_fc
+
+    let trunc_fd: Reader = Reader.new([0xFDu8, 0x01u8, 0x02u8])
+    let e_fd: bool = try { let _ = trunc_fd.read_lenenc_int()?; false } catch {
+        MysqlError.UnexpectedEof { needed: 4u64, .. } => true,
+        _ => ?,
+    }
+    assert e_fd
+
+    let trunc_fe: Reader = Reader.new([0xFEu8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8])
+    let e_fe: bool = try { let _ = trunc_fe.read_lenenc_int()?; false } catch {
+        MysqlError.UnexpectedEof { needed: 9u64, .. } => true,
+        _ => ?,
+    }
+    assert e_fe
+}
+
+test "nul_and_lenenc_strings_and_missing_terminator" {
+    let w: Writer = Writer.new()
+    w.write_nul_str("8.4.3-mysql")
+    w.write_lenenc_str("users")
+    w.write_u8_len_bytes([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])?
+
+    let r: Reader = Reader.new(w.as_bytes())
+    assert r.read_nul_span()?.to_str(w.as_bytes())? == "8.4.3-mysql"
+    assert r.read_lenenc_span()?.to_str(w.as_bytes())? == "users"
+    assert bytes_eq(r.read_u8_len_span()?.slice(w.as_bytes()), [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+    assert r.is_empty()
+
+    // Missing NUL fails strictly on read_nul_span, succeeds on read_nul_or_eof_span
+    let no_nul: [u8; 4] = [0x61u8, 0x62u8, 0x63u8, 0x64u8]
+    let r_strict: Reader = Reader.new(no_nul)
+    let got_missing: bool = try { let _ = r_strict.read_nul_span()?; false } catch {
+        MysqlError.MissingNullTerminator { offset: 0u64 } => true,
+        _ => ?,
+    }
+    assert got_missing
+
+    let r_lax: Reader = Reader.new(no_nul)
+    assert r_lax.read_nul_or_eof_span().to_str(no_nul)? == "abcd"
+    assert r_lax.is_empty()
+}
+
+test "packet_framing_and_multipacket_split_reassembly" {
+    // 1. Single packet exact wire header: payload_len = 5, seq_id = 3 => [0x05, 0x00, 0x00, 0x03, ...]
+    let w: Writer = Writer.new()
+    let next_seq: u8 = write_packet(mut w, [10u8, 20u8, 30u8, 40u8, 50u8], 3u8)?
+    assert next_seq == 4u8
+    assert bytes_eq(w.as_bytes(), [0x05u8, 0x00u8, 0x00u8, 0x03u8, 10u8, 20u8, 30u8, 40u8, 50u8])
+
+    let r: Reader = Reader.new(w.as_bytes())
+    let pkt: PacketSlice = read_packet_slice(mut r)?
+    assert pkt.header.payload_len == 5u32
+    assert pkt.header.sequence_id == 3u8
+    assert bytes_eq(pkt.payload.slice(w.as_bytes()), [10u8, 20u8, 30u8, 40u8, 50u8])
+    assert r.is_empty()
+
+    // 2. MAX_PAYLOAD_LEN (0x00FFFFFF) header encode/decode boundary
+    w.clear()
+    write_packet_header(mut w, MAX_PAYLOAD_LEN, 0xFEu8)?
+    assert bytes_eq(w.as_bytes(), [0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8])
+    let rh: Reader = Reader.new(w.as_bytes())
+    let hdr: PacketHeader = read_packet_header(mut rh)?
+    assert hdr.payload_len == MAX_PAYLOAD_LEN && hdr.sequence_id == 0xFEu8
+
+    // 3. Multi-packet split with exact multiple of chunk_limit + seq_id wraparound (254 -> 255 -> 0)
+    let payload_exact: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        payload_exact.push((i + 1u64).to_u8())
+        i += 1u64
+    }
+    w.clear()
+    let seq_after: u8 = write_packet_with_chunk_limit(mut w, payload_exact, 254u8, 8u32)?
+    // Chunks: 8B (seq 254) + 8B (seq 255) + 0B terminator (seq 0) => next seq = 1
+    assert seq_after == 1u8
+    assert w.len() == 4u64 + 8u64 + 4u64 + 8u64 + 4u64
+
+    let rm: Reader = Reader.new(w.as_bytes())
+    let reassembled: ReassembledPacket = read_logical_packet_with_limits(mut rm, 8u32, 64u64)?
+    assert reassembled.first_seq_id == 254u8
+    assert reassembled.last_seq_id == 0u8
+    assert reassembled.chunk_count == 3u32
+    assert bytes_eq(reassembled.payload, payload_exact)
+    assert rm.is_empty()
+
+    // 4. Empty payload encodes as 1 zero-length packet
+    w.clear()
+    let seq_empty: u8 = write_packet(mut w, [], 7u8)?
+    assert seq_empty == 8u8
+    assert bytes_eq(w.as_bytes(), [0x00u8, 0x00u8, 0x00u8, 0x07u8])
+    let re: Reader = Reader.new(w.as_bytes())
+    let pe: ReassembledPacket = read_logical_packet(mut re)?
+    assert pe.chunk_count == 1u32 && pe.payload.is_empty() && pe.first_seq_id == 7u8
+
+    // 5. Non-contiguous sequence_id must fail InvalidSequenceId
+    let bad_seq: [u8; 16] = [
+        4u8, 0u8, 0u8, 1u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8,
+        2u8, 0u8, 0u8, 5u8, 0xEEu8, 0xFFu8, 0u8, 0u8,
+    ]
+    let r_bad: Reader = Reader.new(bad_seq)
+    let got_bad_seq: bool = try {
+        let _ = read_logical_packet_with_limits(mut r_bad, 4u32, 64u64)?
+        false
+    } catch {
+        MysqlError.InvalidSequenceId { expected: 2u8, got: 5u8 } => true,
+        _ => ?,
+    }
+    assert got_bad_seq
+
+    // 6. PacketTooLarge enforcement
+    let r_lim: Reader = Reader.new(w.as_bytes())
+    let _ = r_lim
+    let r_big: Reader = Reader.new(bad_seq)
+    let got_big: bool = try {
+        let _ = read_logical_packet_with_limits(mut r_big, 4u32, 3u64)?
+        false
+    } catch {
+        MysqlError.PacketTooLarge { size: 4u64, limit: 3u64 } => true,
+        _ => ?,
+    }
+    assert got_big
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wire_zero_alloc_scan(stream: [u8]) -> u64 fails { MysqlError } {
+    let r: Reader = Reader.new(stream)
+    let pkt: PacketSlice = read_packet_slice(mut r)?
+    let pr: Reader = Reader.new(pkt.payload.slice(stream))
+    let a: u64 = pr.read_lenenc_int()?
+    let b: u64 = pr.read_lenenc_int()?
+    let s: [u8] = pr.read_lenenc_bytes_view()?
+    let tag: u32 = pr.read_u32_le()?
+    pr.expect_eof()?
+    r.expect_eof()?
+    a + b + s.len() + tag.to_u64() + pkt.header.sequence_id.to_u64()
+}
+
+test "wire_primitives_zero_heap_allocs_budget" {
+    let payload: Writer = Writer.new()
+    payload.write_lenenc_int(42u64)
+    payload.write_lenenc_int(100_000u64)
+    payload.write_lenenc_str("mysql_wire")
+    payload.write_u32_le(777u32)
+
+    let framed: Writer = Writer.new()
+    let _ = write_packet(mut framed, payload.as_bytes(), 5u8)?
+
+    let sum: u64 = wire_zero_alloc_scan(framed.as_bytes())?
+    assert sum == 42u64 + 100_000u64 + 10u64 + 777u64 + 5u64
+}
+
+test "capability_status_column_flags_and_commands_roundtrip" {
+    let caps: CapabilityFlags = CapabilityFlags.empty()
+        .with_flag(CLIENT_PROTOCOL_41)
+        .with_flag(CLIENT_DEPRECATE_EOF)
+        .with_flag(MARIADB_CLIENT_CACHE_METADATA)
+    assert caps.contains(CLIENT_PROTOCOL_41 | CLIENT_DEPRECATE_EOF)
+    assert caps.mariadb_ext_u32() == 0x10u32
+    let dropped: CapabilityFlags = caps.without_flag(CLIENT_DEPRECATE_EOF)
+    assert !dropped.contains(CLIENT_DEPRECATE_EOF)
+    assert dropped.contains(CLIENT_PROTOCOL_41)
+
+    let sf: StatusFlags = StatusFlags.empty()
+        .with_flag(SERVER_STATUS_IN_TRANS)
+        .with_flag(SERVER_STATUS_AUTOCOMMIT)
+    assert sf.contains(SERVER_STATUS_IN_TRANS | SERVER_STATUS_AUTOCOMMIT)
+
+    let cf: ColumnFlags = ColumnFlags.from_bits(NOT_NULL_FLAG | UNSIGNED_FLAG | BINARY_FLAG)
+    assert cf.is_not_null() && cf.is_unsigned() && cf.is_binary()
+
+    // Verify all Command wire bytes round-trip
+    let cmd_codes: [u8; 33] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8,
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+        0xFAu8,
+    ]
+    let i: u64 = 0u64
+    while i < 33u64 {
+        let c: Command = Command.from_u8(cmd_codes[i])?
+        assert c.to_u8() == cmd_codes[i]
+        i += 1u64
+    }
+    let bad_cmd: Result<Command, MysqlError> = try Command.from_u8(0x99u8)
+    assert bad_cmd.is_err()
+}

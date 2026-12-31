@@ -1,0 +1,798 @@
+/// Low-level MySQL wire primitives: zero-copy `@derive(Copy)` `Reader` over `[u8]`,
+/// single-pass `Writer` over `std.bytes.Bytes`, length-encoded integers/strings,
+/// NUL-terminated strings, packet header framing (`u24_le + seq_id`), and
+/// multi-packet split/reassembly (`0xFFFFFF` chunk boundaries).
+namespace mysql_wire
+
+// ---------------------------------------------------------------------------
+// Zero-copy Reader (@derive(Copy) cursor over [u8])
+// ---------------------------------------------------------------------------
+
+/// Zero-copy, `@derive(Copy)` binary cursor over a MySQL wire payload `[u8]`.
+@derive(Copy)
+pub struct Reader {
+    priv data: [u8]
+    priv pos: u64
+}
+
+/// Create a `Reader` positioned at offset `0`.
+@inline(always)
+pub fn Reader.new(data: [u8]) -> Reader {
+    Reader { data, pos: 0u64 }
+}
+
+/// Current byte offset within the underlying slice.
+@inline(always)
+pub fn Reader.pos(r: Reader) -> u64 {
+    r.pos
+}
+
+/// Number of unread bytes remaining.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.remaining(r: Reader) -> u64 {
+    r.data.len() - r.pos
+}
+
+/// True when every byte has been consumed.
+@inline(always)
+pub fn Reader.is_empty(r: Reader) -> bool {
+    r.pos >= r.data.len()
+}
+
+/// Borrow the full underlying byte slice.
+@inline(always)
+pub fn Reader.source(r: Reader) -> [u8] {
+    r.data
+}
+
+/// Borrow the unread tail without advancing.
+@inline(always)
+pub fn Reader.rest(r: Reader) -> [u8] {
+    r.data[r.pos..r.data.len()]
+}
+
+/// Peek at the next byte without advancing.
+@inline(always)
+pub fn Reader.peek_u8(r: Reader) -> u8 fails { MysqlError } {
+    let at: u64 = r.pos
+    if at >= r.data.len() {
+        fail .UnexpectedEof { offset: at, needed: 1u64 }
+    }
+    r.data[at]
+}
+
+/// Skip `n` bytes, failing with `UnexpectedEof` if fewer than `n` remain.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.skip(mut r: Reader, n: u64) fails { MysqlError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < n {
+        fail .UnexpectedEof { offset: at, needed: n }
+    }
+    r.pos = at + n
+}
+
+/// Read an unsigned 8-bit integer.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_u8(mut r: Reader) -> u8 fails { MysqlError } {
+    let at: u64 = r.pos
+    if at >= r.data.len() {
+        fail .UnexpectedEof { offset: at, needed: 1u64 }
+    }
+    let v: u8 = r.data[at]
+    r.pos = at + 1u64
+    v
+}
+
+/// Read a signed 8-bit integer.
+@inline(always)
+pub fn Reader.read_i8(mut r: Reader) -> i8 fails { MysqlError } {
+    r.read_u8()?.to_i8()
+}
+
+/// Read a little-endian unsigned 16-bit integer.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_u16_le(mut r: Reader) -> u16 fails { MysqlError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 2u64 {
+        fail .UnexpectedEof { offset: at, needed: 2u64 }
+    }
+    let v: u16 = std.bytes.load_u16_le(r.data, at)
+    r.pos = at + 2u64
+    v
+}
+
+/// Read a little-endian signed 16-bit integer.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_i16_le(mut r: Reader) -> i16 fails { MysqlError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 2u64 {
+        fail .UnexpectedEof { offset: at, needed: 2u64 }
+    }
+    let v: i16 = std.bytes.load_i16_le(r.data, at)
+    r.pos = at + 2u64
+    v
+}
+
+/// Read a little-endian unsigned 24-bit integer (`0..=0x00FF_FFFF`).
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_u24_le(mut r: Reader) -> u32 fails { MysqlError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 3u64 {
+        fail .UnexpectedEof { offset: at, needed: 3u64 }
+    }
+    let v: u32 = std.bytes.load_u24_le(r.data, at)
+    r.pos = at + 3u64
+    v
+}
+
+/// Read a sign-extended little-endian signed 24-bit integer (`-8_388_608..=8_388_607`).
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_i24_le(mut r: Reader) -> i32 fails { MysqlError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 3u64 {
+        fail .UnexpectedEof { offset: at, needed: 3u64 }
+    }
+    let v: i32 = std.bytes.load_i24_le(r.data, at)
+    r.pos = at + 3u64
+    v
+}
+
+/// Read a little-endian unsigned 32-bit integer.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_u32_le(mut r: Reader) -> u32 fails { MysqlError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 4u64 {
+        fail .UnexpectedEof { offset: at, needed: 4u64 }
+    }
+    let v: u32 = std.bytes.load_u32_le(r.data, at)
+    r.pos = at + 4u64
+    v
+}
+
+/// Read a little-endian signed 32-bit integer.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_i32_le(mut r: Reader) -> i32 fails { MysqlError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 4u64 {
+        fail .UnexpectedEof { offset: at, needed: 4u64 }
+    }
+    let v: i32 = std.bytes.load_i32_le(r.data, at)
+    r.pos = at + 4u64
+    v
+}
+
+/// Read a little-endian unsigned 64-bit integer.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_u64_le(mut r: Reader) -> u64 fails { MysqlError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 8u64 {
+        fail .UnexpectedEof { offset: at, needed: 8u64 }
+    }
+    let v: u64 = std.bytes.load_u64_le(r.data, at)
+    r.pos = at + 8u64
+    v
+}
+
+/// Read a little-endian signed 64-bit integer.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_i64_le(mut r: Reader) -> i64 fails { MysqlError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 8u64 {
+        fail .UnexpectedEof { offset: at, needed: 8u64 }
+    }
+    let v: i64 = std.bytes.load_i64_le(r.data, at)
+    r.pos = at + 8u64
+    v
+}
+
+/// Read an IEEE-754 little-endian 32-bit float.
+@inline(always)
+pub fn Reader.read_f32_le(mut r: Reader) -> f32 fails { MysqlError } {
+    std.f32.from_bits(r.read_u32_le()?)
+}
+
+/// Read an IEEE-754 little-endian 64-bit double.
+@inline(always)
+pub fn Reader.read_f64_le(mut r: Reader) -> f64 fails { MysqlError } {
+    std.f64.from_bits(r.read_u64_le()?)
+}
+
+/// Read `n` bytes as a zero-copy `Span`.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_span(mut r: Reader, n: u64) -> Span fails { MysqlError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < n {
+        fail .UnexpectedEof { offset: at, needed: n }
+    }
+    r.pos = at + n
+    Span { start: at, len: n }
+}
+
+/// Read `n` bytes as a zero-copy slice view.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_bytes_view(mut r: Reader, n: u64) -> [u8] fails { MysqlError } {
+    let sp: Span = r.read_span(n)?
+    r.data[sp.start..sp.start + sp.len]
+}
+
+/// Read exactly 8 bytes into a fixed array (e.g. Handshake auth-plugin-data part 1).
+@inline
+pub fn Reader.read_u8x8(mut r: Reader) -> [u8; 8] fails { MysqlError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 8u64 {
+        fail .UnexpectedEof { offset: at, needed: 8u64 }
+    }
+    let out: [u8; 8] = [
+        r.data[at],
+        r.data[at + 1u64],
+        r.data[at + 2u64],
+        r.data[at + 3u64],
+        r.data[at + 4u64],
+        r.data[at + 5u64],
+        r.data[at + 6u64],
+        r.data[at + 7u64],
+    ]
+    r.pos = at + 8u64
+    out
+}
+
+/// Read exactly 5 bytes into a fixed array (e.g. `ERR` packet `sql_state`).
+@inline
+pub fn Reader.read_u8x5(mut r: Reader) -> [u8; 5] fails { MysqlError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 5u64 {
+        fail .UnexpectedEof { offset: at, needed: 5u64 }
+    }
+    let out: [u8; 5] = [
+        r.data[at],
+        r.data[at + 1u64],
+        r.data[at + 2u64],
+        r.data[at + 3u64],
+        r.data[at + 4u64],
+    ]
+    r.pos = at + 5u64
+    out
+}
+
+/// Consume all remaining bytes as a zero-copy `Span`.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_rest_span(mut r: Reader) -> Span {
+    let at: u64 = r.pos
+    let len: u64 = r.data.len() - at
+    r.pos = r.data.len()
+    Span { start: at, len }
+}
+
+/// Consume all remaining bytes as a zero-copy slice view.
+@inline(always)
+pub fn Reader.read_rest_view(mut r: Reader) -> [u8] {
+    let sp: Span = r.read_rest_span()
+    r.data[sp.start..sp.start + sp.len]
+}
+
+// ---------------------------------------------------------------------------
+// Length-Encoded Integer & String + NUL-terminated String
+// ---------------------------------------------------------------------------
+
+/// Read a MySQL length-encoded integer (`int<lenenc>`).
+///
+/// Strictly rejects `0xFB` (`UnexpectedNull`) and `0xFF` (`InvalidLenencPrefix`),
+/// as well as truncated multi-byte encodings (`UnexpectedEof`).
+@inline
+@overflow(wrap)
+pub fn Reader.read_lenenc_int(mut r: Reader) -> u64 fails { MysqlError } {
+    let at: u64 = r.pos
+    if at >= r.data.len() {
+        fail .UnexpectedEof { offset: at, needed: 1u64 }
+    }
+    let b: u8 = r.data[at]
+    if b < 0xFBu8 {
+        r.pos = at + 1u64
+        b.to_u64()
+    } else if b == 0xFCu8 {
+        if r.data.len() - at < 3u64 {
+            fail .UnexpectedEof { offset: at, needed: 3u64 }
+        }
+        let v: u64 = std.bytes.load_u16_le(r.data, at + 1u64).to_u64()
+        r.pos = at + 3u64
+        v
+    } else if b == 0xFDu8 {
+        if r.data.len() - at < 4u64 {
+            fail .UnexpectedEof { offset: at, needed: 4u64 }
+        }
+        let v: u64 = std.bytes.load_u24_le(r.data, at + 1u64).to_u64()
+        r.pos = at + 4u64
+        v
+    } else if b == 0xFEu8 {
+        if r.data.len() - at < 9u64 {
+            fail .UnexpectedEof { offset: at, needed: 9u64 }
+        }
+        let v: u64 = std.bytes.load_u64_le(r.data, at + 1u64)
+        r.pos = at + 9u64
+        v
+    } else if b == 0xFBu8 {
+        fail .UnexpectedNull { offset: at }
+    } else {
+        fail .InvalidLenencPrefix { offset: at, byte: b }
+    }
+}
+
+/// Read a nullable length-encoded integer: returns `.None` on `0xFB`, rejects `0xFF`.
+@inline
+pub fn Reader.read_lenenc_int_opt(mut r: Reader) -> Option<u64> fails { MysqlError } {
+    let b: u8 = r.peek_u8()?
+    if b == 0xFBu8 {
+        r.pos += 1u64
+        .None
+    } else {
+        .Some(r.read_lenenc_int()?)
+    }
+}
+
+/// Read a MySQL length-encoded byte string (`string<lenenc>`) as a zero-copy `Span`.
+@inline
+pub fn Reader.read_lenenc_span(mut r: Reader) -> Span fails { MysqlError } {
+    let len: u64 = r.read_lenenc_int()?
+    r.read_span(len)?
+}
+
+/// Read a MySQL length-encoded byte string (`string<lenenc>`) as a zero-copy slice view.
+@inline
+pub fn Reader.read_lenenc_bytes_view(mut r: Reader) -> [u8] fails { MysqlError } {
+    let sp: Span = r.read_lenenc_span()?
+    r.data[sp.start..sp.start + sp.len]
+}
+
+/// Read a nullable MySQL length-encoded string (`0xFB` -> `.None`, else `.Some(Span)`).
+@inline
+pub fn Reader.read_lenenc_span_opt(mut r: Reader) -> Option<Span> fails { MysqlError } {
+    let b: u8 = r.peek_u8()?
+    if b == 0xFBu8 {
+        r.pos += 1u64
+        .None
+    } else {
+        .Some(r.read_lenenc_span()?)
+    }
+}
+
+/// Read a `u8`-length-prefixed byte slice as a zero-copy `Span`.
+@inline
+pub fn Reader.read_u8_len_span(mut r: Reader) -> Span fails { MysqlError } {
+    let len: u64 = r.read_u8()?.to_u64()
+    r.read_span(len)?
+}
+
+/// Read a NUL-terminated string (`string<NUL>`) as a zero-copy `Span` (excluding the NUL byte).
+/// Fails with `MissingNullTerminator` if no `0x00` byte exists before the end of the buffer.
+@inline
+@overflow(wrap)
+pub fn Reader.read_nul_span(mut r: Reader) -> Span fails { MysqlError } {
+    let start: u64 = r.pos
+    let n: u64 = r.data.len()
+    let i: u64 = start
+    while i < n {
+        if r.data[i] == 0u8 {
+            r.pos = i + 1u64
+            return Span { start, len: i - start }
+        }
+        i += 1u64
+    }
+    fail .MissingNullTerminator { offset: start }
+}
+
+/// Read a NUL-terminated string (`string<NUL>`) as a zero-copy slice view.
+@inline
+pub fn Reader.read_nul_bytes_view(mut r: Reader) -> [u8] fails { MysqlError } {
+    let sp: Span = r.read_nul_span()?
+    r.data[sp.start..sp.start + sp.len]
+}
+
+/// Read a NUL-terminated string or consume to EOF if the trailing NUL is omitted
+/// (handles the documented MySQL 5.5/8.0 `HandshakePacket.auth_plugin_name` quirk).
+@inline
+@overflow(wrap)
+pub fn Reader.read_nul_or_eof_span(mut r: Reader) -> Span {
+    let start: u64 = r.pos
+    let n: u64 = r.data.len()
+    let i: u64 = start
+    while i < n {
+        if r.data[i] == 0u8 {
+            r.pos = i + 1u64
+            return Span { start, len: i - start }
+        }
+        i += 1u64
+    }
+    r.pos = n
+    Span { start, len: n - start }
+}
+
+/// Fail with `TrailingBytes` if any unread bytes remain.
+@inline(always)
+pub fn Reader.expect_eof(r: Reader) fails { MysqlError } {
+    if !r.is_empty() {
+        fail .TrailingBytes { remaining: r.remaining() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writer (single-pass encoder over std.bytes.Bytes)
+// ---------------------------------------------------------------------------
+
+/// Single-pass binary encoder over a reusable `std.bytes.Bytes` buffer.
+pub struct Writer {
+    priv buf: std.bytes.Bytes
+}
+
+/// Create an empty `Writer`.
+@inline
+pub fn Writer.new() -> Writer {
+    Writer { buf: std.bytes.Bytes.new() }
+}
+
+/// Create a `Writer` with preallocated byte capacity.
+@inline
+pub fn Writer.with_capacity(cap: u64) -> Writer {
+    Writer { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Clear written bytes while preserving capacity for buffer reuse.
+@inline(always)
+pub fn Writer.clear(mut w: Writer) {
+    w.buf.clear()
+}
+
+/// Number of encoded bytes currently buffered.
+@inline(always)
+pub fn Writer.len(w: Writer) -> u64 {
+    w.buf.len()
+}
+
+/// True when no bytes have been written.
+@inline(always)
+pub fn Writer.is_empty(w: Writer) -> bool {
+    w.buf.is_empty()
+}
+
+/// Borrow the encoded wire bytes.
+@inline(always)
+pub fn Writer.as_bytes(w: Writer) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Consume the writer and return its owned `Vec<u8>`.
+@inline
+pub fn Writer.into_vec(move w: Writer) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+/// Reserve at least `additional` spare bytes.
+@inline(always)
+pub fn Writer.reserve(mut w: Writer, additional: u64) {
+    w.buf.reserve(additional)
+}
+
+@inline(always)
+pub fn Writer.write_u8(mut w: Writer, v: u8) {
+    w.buf.push_byte(v)
+}
+
+@inline(always)
+pub fn Writer.write_i8(mut w: Writer, v: i8) {
+    w.buf.push_byte(v.to_u8())
+}
+
+@inline(always)
+pub fn Writer.write_u16_le(mut w: Writer, v: u16) {
+    w.buf.push_u16_le(v)
+}
+
+@inline(always)
+pub fn Writer.write_i16_le(mut w: Writer, v: i16) {
+    w.buf.push_u16_le(v.to_u16())
+}
+
+@inline(always)
+pub fn Writer.write_u24_le(mut w: Writer, v: u32) {
+    w.buf.push_u24_le(v)
+}
+
+@inline(always)
+pub fn Writer.write_i24_le(mut w: Writer, v: i32) {
+    w.buf.push_u24_le(v.to_u32())
+}
+
+@inline(always)
+pub fn Writer.write_u32_le(mut w: Writer, v: u32) {
+    w.buf.push_u32_le(v)
+}
+
+@inline(always)
+pub fn Writer.write_i32_le(mut w: Writer, v: i32) {
+    w.buf.push_u32_le(v.to_u32())
+}
+
+@inline(always)
+pub fn Writer.write_u64_le(mut w: Writer, v: u64) {
+    w.buf.push_u64_le(v)
+}
+
+@inline(always)
+pub fn Writer.write_i64_le(mut w: Writer, v: i64) {
+    w.buf.push_u64_le(v.to_u64())
+}
+
+@inline(always)
+pub fn Writer.write_f32_le(mut w: Writer, v: f32) {
+    w.buf.push_u32_le(std.f32.to_bits(v))
+}
+
+@inline(always)
+pub fn Writer.write_f64_le(mut w: Writer, v: f64) {
+    w.buf.push_u64_le(std.f64.to_bits(v))
+}
+
+@inline(always)
+pub fn Writer.write_bytes(mut w: Writer, b: [u8]) {
+    w.buf.push_bytes(b)
+}
+
+/// Write `count` zero bytes (`0x00`).
+pub fn Writer.write_zeros(mut w: Writer, count: u64) {
+    w.buf.reserve(count)
+    let i: u64 = 0u64
+    while i < count {
+        w.buf.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+/// Encoded byte width of a MySQL length-encoded integer (`1`, `3`, `4`, or `9`).
+@inline(always)
+pub fn lenenc_int_size(n: u64) -> u64 {
+    if n < 251u64 {
+        1u64
+    } else if n < 65_536u64 {
+        3u64
+    } else if n < 16_777_216u64 {
+        4u64
+    } else {
+        9u64
+    }
+}
+
+/// Encoded byte width of a MySQL length-encoded byte string (`lenenc_int_size(len) + len`).
+@inline(always)
+pub fn lenenc_str_size(len: u64) -> u64 {
+    lenenc_int_size(len) + len
+}
+
+/// Write a MySQL length-encoded integer (`int<lenenc>`).
+@inline
+pub fn Writer.write_lenenc_int(mut w: Writer, n: u64) {
+    if n < 251u64 {
+        w.buf.push_byte(n.to_u8())
+    } else if n < 65_536u64 {
+        w.buf.push_byte(0xFCu8)
+        w.buf.push_u16_le(n.to_u16())
+    } else if n < 16_777_216u64 {
+        w.buf.push_byte(0xFDu8)
+        w.buf.push_u24_le(n.to_u32())
+    } else {
+        w.buf.push_byte(0xFEu8)
+        w.buf.push_u64_le(n)
+    }
+}
+
+/// Write a MySQL length-encoded byte string (`string<lenenc>`).
+@inline
+pub fn Writer.write_lenenc_bytes(mut w: Writer, b: [u8]) {
+    w.write_lenenc_int(b.len())
+    w.buf.push_bytes(b)
+}
+
+/// Write a UTF-8 `str` as a MySQL length-encoded string (`string<lenenc>`).
+@inline
+pub fn Writer.write_lenenc_str(mut w: Writer, s: str) {
+    w.write_lenenc_int(s.len())
+    w.buf.push_str(s)
+}
+
+/// Write a NUL-terminated byte slice (`string<NUL>`).
+@inline
+pub fn Writer.write_nul_bytes(mut w: Writer, b: [u8]) {
+    w.buf.push_bytes(b)
+    w.buf.push_byte(0u8)
+}
+
+/// Write a NUL-terminated UTF-8 string (`string<NUL>`).
+@inline
+pub fn Writer.write_nul_str(mut w: Writer, s: str) {
+    w.buf.push_str(s)
+    w.buf.push_byte(0u8)
+}
+
+/// Write a `u8`-length-prefixed byte slice (fails with `ValueOutOfRange` if `b.len() > 255`).
+@inline
+pub fn Writer.write_u8_len_bytes(mut w: Writer, b: [u8]) fails { MysqlError } {
+    if b.len() > 255u64 {
+        fail .ValueOutOfRange
+    }
+    w.buf.push_byte(b.len().to_u8())
+    w.buf.push_bytes(b)
+}
+
+// ---------------------------------------------------------------------------
+// Packet Framing (4-byte header: u24_le payload_len + u8 sequence_id)
+// & Multi-Packet Split / Reassembly
+// ---------------------------------------------------------------------------
+
+/// 4-byte MySQL wire packet header.
+@derive(Copy, Eq, Show)
+pub struct PacketHeader {
+    pub payload_len: u32
+    pub sequence_id: u8
+}
+
+/// Zero-copy view of a single framed MySQL packet chunk inside a wire stream.
+@derive(Copy, Eq, Show)
+pub struct PacketSlice {
+    pub header: PacketHeader
+    pub payload: Span
+}
+
+/// Read a 4-byte MySQL packet header (`u24_le` payload length + `u8` sequence ID).
+@inline(always)
+@overflow(wrap)
+pub fn read_packet_header(mut r: Reader) -> PacketHeader fails { MysqlError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 4u64 {
+        fail .UnexpectedEof { offset: at, needed: 4u64 }
+    }
+    let word: u32 = std.bytes.load_u32_le(r.data, at)
+    r.pos = at + 4u64
+    PacketHeader {
+        payload_len: word & 0x00FF_FFFFu32,
+        sequence_id: (word >> 24u32).to_u8(),
+    }
+}
+
+/// Read one complete single-chunk MySQL packet frame as a zero-copy `PacketSlice`.
+@inline(always)
+pub fn read_packet_slice(mut r: Reader) -> PacketSlice fails { MysqlError } {
+    let header: PacketHeader = read_packet_header(mut r)?
+    let payload: Span = r.read_span(header.payload_len.to_u64())?
+    PacketSlice { header, payload }
+}
+
+/// Write a 4-byte MySQL packet header (`payload_len <= 0x00FF_FFFF`).
+@inline(always)
+pub fn write_packet_header(mut w: Writer, payload_len: u32, sequence_id: u8) fails { MysqlError } {
+    if payload_len > MAX_PAYLOAD_LEN {
+        fail .ValueOutOfRange
+    }
+    let word: u32 = payload_len | (sequence_id.to_u32() << 24u32)
+    w.write_u32_le(word)
+}
+
+/// Encode a logical MySQL payload into one or more wire packets, splitting at
+/// `max_chunk` (`1..=0xFFFFFF`, standard is `MAX_PAYLOAD_LEN`) and emitting a
+/// trailing 0-byte packet whenever `payload.len()` is a non-zero multiple of `max_chunk`
+/// (or empty payload -> single 0-byte packet). Returns the next `sequence_id` (mod 256).
+@overflow(wrap)
+pub fn write_packet_with_chunk_limit(
+    mut w: Writer,
+    payload: [u8],
+    start_seq_id: u8,
+    max_chunk: u32,
+) -> u8 fails { MysqlError } {
+    if max_chunk == 0u32 || max_chunk > MAX_PAYLOAD_LEN {
+        fail .ValueOutOfRange
+    }
+    let total: u64 = payload.len()
+    let chunk_cap: u64 = max_chunk.to_u64()
+    let seq: u8 = start_seq_id
+    if total == 0u64 {
+        write_packet_header(mut w, 0u32, seq)?
+        return seq + 1u8
+    }
+    let off: u64 = 0u64
+    while off < total {
+        let rem: u64 = total - off
+        let n: u64 = if rem > chunk_cap { chunk_cap } else { rem }
+        write_packet_header(mut w, n.to_u32(), seq)?
+        w.write_bytes(payload[off..off + n])
+        seq = seq + 1u8
+        off = off + n
+    }
+    if total % chunk_cap == 0u64 {
+        write_packet_header(mut w, 0u32, seq)?
+        seq = seq + 1u8
+    }
+    seq
+}
+
+/// Encode a logical MySQL payload into standard `<= 0xFFFFFF` framed wire packets.
+/// Returns the next `sequence_id` (wrapping `u8`).
+pub fn write_packet(mut w: Writer, payload: [u8], start_seq_id: u8) -> u8 fails { MysqlError } {
+    write_packet_with_chunk_limit(mut w, payload, start_seq_id, MAX_PAYLOAD_LEN)?
+}
+
+/// Reassembled logical MySQL packet spanning one or more wire chunks.
+@derive(Eq, Show)
+pub struct ReassembledPacket {
+    pub first_seq_id: u8
+    pub last_seq_id: u8
+    pub chunk_count: u32
+    pub payload: Vec<u8>
+}
+
+/// Decode and reassemble one complete logical MySQL packet (joining `max_chunk`-sized
+/// continuation chunks until a chunk with `payload_len < max_chunk` arrives).
+/// Validates contiguous `sequence_id` (wrapping `u8`) and enforces `max_allowed_packet`.
+@overflow(wrap)
+pub fn read_logical_packet_with_limits(
+    mut r: Reader,
+    max_chunk: u32,
+    max_allowed_packet: u64,
+) -> ReassembledPacket fails { MysqlError } {
+    if max_chunk == 0u32 || max_chunk > MAX_PAYLOAD_LEN {
+        fail .ValueOutOfRange
+    }
+    let first_hdr: PacketHeader = read_packet_header(mut r)?
+    let first_len: u64 = first_hdr.payload_len.to_u64()
+    if first_len > max_allowed_packet {
+        fail .PacketTooLarge { size: first_len, limit: max_allowed_packet }
+    }
+    let first_span: Span = r.read_span(first_len)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(first_len)
+    out.push_bytes(first_span.slice(r.source()))
+
+    let last_seq: u8 = first_hdr.sequence_id
+    let chunks: u32 = 1u32
+    let last_len: u32 = first_hdr.payload_len
+
+    while last_len == max_chunk {
+        let next_hdr: PacketHeader = read_packet_header(mut r)?
+        let expected_seq: u8 = last_seq + 1u8
+        if next_hdr.sequence_id != expected_seq {
+            fail .InvalidSequenceId { expected: expected_seq, got: next_hdr.sequence_id }
+        }
+        let next_len: u64 = next_hdr.payload_len.to_u64()
+        let next_total: u64 = out.len() + next_len
+        if next_total > max_allowed_packet {
+            fail .PacketTooLarge { size: next_total, limit: max_allowed_packet }
+        }
+        let sp: Span = r.read_span(next_len)?
+        out.push_bytes(sp.slice(r.source()))
+        last_seq = next_hdr.sequence_id
+        chunks = chunks + 1u32
+        last_len = next_hdr.payload_len
+    }
+
+    ReassembledPacket {
+        first_seq_id: first_hdr.sequence_id,
+        last_seq_id: last_seq,
+        chunk_count: chunks,
+        payload: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+/// Decode and reassemble one complete logical MySQL packet with standard `MAX_PAYLOAD_LEN`
+/// chunking and `DEFAULT_MAX_ALLOWED_PACKET` (4 MiB) limit.
+pub fn read_logical_packet(mut r: Reader) -> ReassembledPacket fails { MysqlError } {
+    read_logical_packet_with_limits(mut r, MAX_PAYLOAD_LEN, DEFAULT_MAX_ALLOWED_PACKET)?
+}

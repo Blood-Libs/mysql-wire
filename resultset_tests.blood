@@ -1,0 +1,363 @@
+/// Unit tests and zero-allocation budget proofs for `ColumnDefinition41`,
+/// Text Protocol rows (`TextRowRef`), Binary Protocol rows (`BinaryRowCursor`),
+/// NULL-bitmaps, temporal validation, and full `Value` round-trips (`resultset.blood`).
+namespace mysql_wire
+
+priv fn rs_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rs_str(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+test "all_column_types_u8_roundtrip_and_invalid_reject" {
+    let valid_codes: [u8; 34] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8,
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8,
+        0xF2u8, 0xF3u8, 0xF5u8, 0xF6u8, 0xF7u8, 0xF8u8, 0xF9u8, 0xFAu8,
+        0xFBu8, 0xFCu8, 0xFDu8, 0xFEu8, 0xFFu8,
+    ]
+    let i: u64 = 0u64
+    while i < 34u64 {
+        let ct: ColumnType = ColumnType.from_u8(valid_codes[i])?
+        assert ct.to_u8() == valid_codes[i]
+        i += 1u64
+    }
+
+    let got_inv: bool = try {
+        let _ = ColumnType.from_u8(0xF4u8)?
+        false
+    } catch {
+        MysqlError.InvalidColumnType { raw: 0xF4u8 } => true,
+        _ => ?,
+    }
+    assert got_inv
+}
+
+test "column_definition_41_roundtrip_and_defaults" {
+    let col: ColumnDefinition41 = ColumnDefinition41 {
+        catalog: rs_str("def"),
+        schema: rs_str("shop"),
+        table: rs_str("orders_alias"),
+        org_table: rs_str("orders"),
+        name: rs_str("total_cents"),
+        org_name: rs_str("amount"),
+        charset: CHARSET_BINARY,
+        column_length: 20u32,
+        column_type: .LongLong,
+        flags: ColumnFlags.from_bits(NOT_NULL_FLAG | UNSIGNED_FLAG | NUM_FLAG),
+        decimals: 0u8,
+        default_values: .None,
+    }
+    let w: Writer = Writer.new()
+    col.encode(mut w)
+    let dec: ColumnDefinition41 = ColumnDefinition41.decode(w.as_bytes())?
+    assert dec == col
+
+    // With COM_FIELD_LIST optional default_values
+    let col_dv: ColumnDefinition41 = ColumnDefinition41 {
+        catalog: rs_str("def"),
+        schema: rs_str("shop"),
+        table: rs_str("orders"),
+        org_table: rs_str("orders"),
+        name: rs_str("currency"),
+        org_name: rs_str("currency"),
+        charset: CHARSET_UTF8MB4_GENERAL_CI,
+        column_length: 12u32,
+        column_type: .Varchar,
+        flags: ColumnFlags.from_bits(NOT_NULL_FLAG),
+        decimals: 0u8,
+        default_values: .Some(rs_str("USD")),
+    }
+    w.clear()
+    col_dv.encode(mut w)
+    let dec_dv: ColumnDefinition41 = ColumnDefinition41.decode_with_defaults(w.as_bytes())?
+    assert dec_dv == col_dv
+
+    // Invalid fixed length byte (not 0x0C) rejected
+    let bad: Vec<u8> = w.into_vec()
+    // catalog(4) + schema(5) + table(7) + org_table(7) + name(9) + org_name(9) = 41
+    bad[41u64] = 0x0Bu8
+    let got_bad_fixed: bool = try {
+        let _ = decode_column_definition_41_view(bad)?
+        false
+    } catch {
+        MysqlError.InvalidFixedFieldsLen { got: 0x0Bu8 } => true,
+        _ => ?,
+    }
+    assert got_bad_fixed
+}
+
+test "text_row_upstream_issue_284_and_roundtrip" {
+    // Ported directly from rust_mysql_common src/value/mod.rs mysql_simple_issue_284
+    let wire: [u8; 14] = [1u8, 49u8, 1u8, 50u8, 1u8, 51u8, 251u8, 1u8, 52u8, 1u8, 53u8, 251u8, 1u8, 55u8]
+    let cells: Vec<Option<Vec<u8>>> = decode_text_row(wire, 8u64)?
+    assert cells.len() == 8u64
+    assert cells[0u64] == .Some(rs_str("1"))
+    assert cells[1u64] == .Some(rs_str("2"))
+    assert cells[2u64] == .Some(rs_str("3"))
+    assert cells[3u64] == .None
+    assert cells[4u64] == .Some(rs_str("4"))
+    assert cells[5u64] == .Some(rs_str("5"))
+    assert cells[6u64] == .None
+    assert cells[7u64] == .Some(rs_str("7"))
+
+    // Re-encode must match byte-for-byte
+    let w: Writer = Writer.new()
+    encode_text_row(mut w, cells)
+    assert rs_bytes_eq(w.as_bytes(), wire)
+
+    // Empty string (0x00) vs NULL (0xFB) + multi-byte UTF-8
+    let mixed: Vec<Option<Vec<u8>>> = [
+        .Some([]),
+        .None,
+        .Some(rs_str("SãoPaulo/東京")),
+        .Some(rs_str("12345.6789")),
+    ]
+    w.clear()
+    encode_text_row(mut w, mixed)
+    assert w.as_bytes()[0u64] == 0x00u8
+    assert w.as_bytes()[1u64] == 0xFBu8
+    let dec_mixed: Vec<Option<Vec<u8>>> = decode_text_row(w.as_bytes(), 4u64)?
+    assert dec_mixed == mixed
+}
+
+test "binary_row_all_types_signed_unsigned_and_multibyte_null_bitmap" {
+    let uflag: ColumnFlags = ColumnFlags.from_bits(UNSIGNED_FLAG)
+    let sflag: ColumnFlags = ColumnFlags.empty()
+
+    let cols: Vec<ColumnMetaLite> = [
+        ColumnMetaLite.new(.Tiny, sflag),        // 0: signed i8
+        ColumnMetaLite.new(.Tiny, uflag),        // 1: unsigned u8
+        ColumnMetaLite.new(.Short, sflag),       // 2: signed i16
+        ColumnMetaLite.new(.Short, uflag),       // 3: unsigned u16
+        ColumnMetaLite.new(.Int24, sflag),       // 4: signed i32 (4B wire!)
+        ColumnMetaLite.new(.Long, uflag),        // 5: unsigned u32 (> i32::MAX)
+        ColumnMetaLite.new(.LongLong, sflag),    // 6: signed i64 (NULL test across byte 0/1 boundary!)
+        ColumnMetaLite.new(.LongLong, uflag),    // 7: unsigned u64 (> i64::MAX!)
+        ColumnMetaLite.new(.Float, sflag),       // 8: f32
+        ColumnMetaLite.new(.Double, sflag),      // 9: f64
+        ColumnMetaLite.new(.Varchar, sflag),     // 10: lenenc string
+        ColumnMetaLite.new(.Blob, sflag),        // 11: lenenc binary blob
+        ColumnMetaLite.new(.NewDecimal, sflag),  // 12: decimal bytes
+        ColumnMetaLite.new(.Json, sflag),        // 13: JSON bytes (NULL)
+        ColumnMetaLite.new(.Date, sflag),        // 14: DATE 4B
+        ColumnMetaLite.new(.Date, sflag),        // 15: DATE 0B (zero date)
+        ColumnMetaLite.new(.Datetime, sflag),    // 16: DATETIME 7B
+        ColumnMetaLite.new(.Timestamp, sflag),   // 17: TIMESTAMP 11B (with micros)
+        ColumnMetaLite.new(.Time, sflag),        // 18: TIME 8B negative
+        ColumnMetaLite.new(.Time, sflag),        // 19: TIME 12B positive with micros
+        ColumnMetaLite.new(.Time, sflag),        // 20: TIME 0B zero
+        ColumnMetaLite.new(.Null, sflag),        // 21: NULL
+    ]
+
+    let values: Vec<Value> = [
+        .Int(-128i64),
+        .UInt(255u64),
+        .Int(-32_768i64),
+        .UInt(65_535u64),
+        .Int(-8_388_608i64),
+        .UInt(3_500_000_000u64),
+        .Null,
+        .UInt(0xFEDC_BA98_7654_3210u64),
+        .Float(-16.25f32),
+        .Double(1024.0625),
+        .Bytes(rs_str("São Paulo")),
+        .Bytes([0x00u8, 0xFFu8, 0x7Fu8, 0x80u8]),
+        .Bytes(rs_str("-99999.12345")),
+        .Null,
+        .Date(MysqlDateTime.date(2026u16, 12u8, 31u8)),
+        .Date(MysqlDateTime.zero()),
+        .Date(MysqlDateTime.new(2026u16, 6u8, 15u8, 14u8, 30u8, 45u8, 0u32)),
+        .Date(MysqlDateTime.new(2026u16, 12u8, 31u8, 23u8, 59u8, 59u8, 999_999u32)),
+        .Time(MysqlTime.new(true, 12u32, 5u8, 30u8, 10u8, 0u32)),
+        .Time(MysqlTime.new(false, 3u32, 18u8, 45u8, 59u8, 654_321u32)),
+        .Time(MysqlTime.zero()),
+        .Null,
+    ]
+
+    let w: Writer = Writer.new()
+    encode_binary_row(mut w, cols, values)?
+
+    // Server NULL bitmap len for 22 cols with offset 2 => (22 + 7 + 2) / 8 = 3 bytes
+    // NULLs at indices:
+    //   col 6  -> bit 8  -> byte 1, bit 0 (0x01)
+    //   col 13 -> bit 15 -> byte 1, bit 7 (0x80)
+    //   col 21 -> bit 23 -> byte 2, bit 7 (0x80)
+    assert w.as_bytes()[0u64] == 0x00u8
+    assert w.as_bytes()[1u64] == 0x00u8
+    assert w.as_bytes()[2u64] == 0x81u8
+    assert w.as_bytes()[3u64] == 0x80u8
+
+    let decoded: Vec<Value> = decode_binary_row(w.as_bytes(), cols)?
+    assert decoded == values
+}
+
+test "binary_temporal_strict_length_validation" {
+    // Ported from rust_mysql_common src/value/mod.rs rejects_temporal_values_with_unexpected_length
+    let r_bad_date: Reader = Reader.new([1u8, 0x42u8])
+    let e1: bool = try { let _ = decode_binary_datetime(mut r_bad_date, .Date)?; false } catch {
+        MysqlError.InvalidTemporalLen { len: 1u8, .. } => true,
+        _ => ?,
+    }
+    assert e1
+
+    let r_bad_date7: Reader = Reader.new([7u8, 0xE8u8, 0x07u8, 5u8, 15u8, 1u8, 2u8, 3u8])
+    let e2: bool = try { let _ = decode_binary_datetime(mut r_bad_date7, .Date)?; false } catch {
+        MysqlError.InvalidTemporalLen { len: 7u8, .. } => true,
+        _ => ?,
+    }
+    assert e2
+
+    let bad_dt_lens: [u8; 7] = [5u8, 6u8, 8u8, 9u8, 10u8, 12u8, 13u8]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let len: u8 = bad_dt_lens[i]
+        let buf: Vec<u8> = Vec.filled<u8>(len.to_u64() + 1u64, 0u8)
+        buf[0u64] = len
+        let r: Reader = Reader.new(buf)
+        let bad: bool = try { let _ = decode_binary_datetime(mut r, .Datetime)?; false } catch {
+            MysqlError.InvalidTemporalLen { .. } => true,
+            _ => ?,
+        }
+        assert bad
+        i += 1u64
+    }
+
+    let r_bad_time: Reader = Reader.new([9u8, 0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 34u8, 56u8, 0u8])
+    let e3: bool = try { let _ = decode_binary_time(mut r_bad_time)?; false } catch {
+        MysqlError.InvalidTemporalLen { len: 9u8, .. } => true,
+        _ => ?,
+    }
+    assert e3
+
+    // Invalid sign byte (2) in TIME
+    let r_bad_sign: Reader = Reader.new([8u8, 2u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8])
+    let e4: bool = try { let _ = decode_binary_time(mut r_bad_sign)?; false } catch {
+        MysqlError.InvalidBool { raw: 2u8 } => true,
+        _ => ?,
+    }
+    assert e4
+}
+
+@budget(max_heap_allocs: 0)
+priv fn resultset_zero_alloc_stream(
+    col0_buf: [u8],
+    col1_buf: [u8],
+    col2_buf: [u8],
+    bin_row: [u8],
+    txt_row: [u8],
+) -> u64 fails { MysqlError } {
+    let c0: ColumnDefinition41View = decode_column_definition_41_view(col0_buf)?
+    let c1: ColumnDefinition41View = decode_column_definition_41_view(col1_buf)?
+    let c2: ColumnDefinition41View = decode_column_definition_41_view(col2_buf)?
+
+    let acc: u64 = c0.name.len + c1.name.len + c2.name.len
+
+    let cur: BinaryRowCursor = BinaryRowCursor.new(bin_row, 3u64)?
+    match cur.next_value(c0.column_type, c0.flags)? {
+        .Int(v) => acc += v.to_u64(),
+        _ => fail .TypeMismatch,
+    }
+    match cur.next_value(c1.column_type, c1.flags)? {
+        .Bytes(sp) => acc += sp.len,
+        _ => fail .TypeMismatch,
+    }
+    match cur.next_value(c2.column_type, c2.flags)? {
+        .Null => acc += 1u64,
+        _ => fail .TypeMismatch,
+    }
+    cur.finish()?
+
+    let trow: TextRowRef = TextRowRef.new(txt_row, 3u64)
+    match trow.next_cell()? {
+        .Bytes(sp) => acc += sp.len,
+        .Null => fail .TypeMismatch,
+    }
+    match trow.next_cell()? {
+        .Null => acc += 1u64,
+        .Bytes(_) => fail .TypeMismatch,
+    }
+    match trow.next_cell()? {
+        .Bytes(sp) => acc += sp.len,
+        .Null => fail .TypeMismatch,
+    }
+    trow.finish()?
+
+    acc
+}
+
+test "resultset_streaming_zero_heap_allocs_budget" {
+    let c0: ColumnDefinition41 = ColumnDefinition41 {
+        catalog: rs_str("def"), schema: rs_str("db"), table: rs_str("t"), org_table: rs_str("t"),
+        name: rs_str("id"), org_name: rs_str("id"), charset: CHARSET_BINARY, column_length: 20u32,
+        column_type: .LongLong, flags: ColumnFlags.from_bits(NOT_NULL_FLAG), decimals: 0u8,
+        default_values: .None,
+    }
+    let c1: ColumnDefinition41 = ColumnDefinition41 {
+        catalog: rs_str("def"), schema: rs_str("db"), table: rs_str("t"), org_table: rs_str("t"),
+        name: rs_str("label"), org_name: rs_str("label"), charset: CHARSET_UTF8MB4_GENERAL_CI, column_length: 64u32,
+        column_type: .Varchar, flags: ColumnFlags.empty(), decimals: 0u8,
+        default_values: .None,
+    }
+    let c2: ColumnDefinition41 = ColumnDefinition41 {
+        catalog: rs_str("def"), schema: rs_str("db"), table: rs_str("t"), org_table: rs_str("t"),
+        name: rs_str("note"), org_name: rs_str("note"), charset: CHARSET_UTF8MB4_GENERAL_CI, column_length: 64u32,
+        column_type: .Varchar, flags: ColumnFlags.empty(), decimals: 0u8,
+        default_values: .None,
+    }
+
+    let w0: Writer = Writer.new()
+    c0.encode(mut w0)
+    let w1: Writer = Writer.new()
+    c1.encode(mut w1)
+    let w2: Writer = Writer.new()
+    c2.encode(mut w2)
+
+    let metas: [ColumnMetaLite; 3] = [c0.to_meta_lite(), c1.to_meta_lite(), c2.to_meta_lite()]
+    let wb: Writer = Writer.new()
+    encode_binary_row(mut wb, metas, [.Int(100i64), .Bytes(rs_str("alpha")), .Null])?
+
+    let wt: Writer = Writer.new()
+    encode_text_row(mut wt, [.Some(rs_str("100")), .None, .Some(rs_str("beta"))])
+
+    let got: u64 = resultset_zero_alloc_stream(
+        w0.as_bytes(),
+        w1.as_bytes(),
+        w2.as_bytes(),
+        wb.as_bytes(),
+        wt.as_bytes(),
+    )?
+    // names (2 + 5 + 4 = 11) + bin (100 + 5 + 1 = 106) + text (3 + 1 + 4 = 8) = 125
+    assert got == 125u64
+}
+
+test "null_bitmap_widths_and_binary_encode_validation" {
+    assert null_bitmap_len(1u64, SERVER_NULL_BITMAP_OFFSET) == 1u64
+    assert null_bitmap_len(6u64, SERVER_NULL_BITMAP_OFFSET) == 1u64
+    assert null_bitmap_len(7u64, SERVER_NULL_BITMAP_OFFSET) == 2u64
+    assert null_bitmap_len(12u64, SERVER_NULL_BITMAP_OFFSET) == 2u64
+    assert null_bitmap_len(14u64, SERVER_NULL_BITMAP_OFFSET) == 2u64
+    assert null_bitmap_len(15u64, SERVER_NULL_BITMAP_OFFSET) == 3u64
+
+    assert null_bitmap_len(1u64, CLIENT_NULL_BITMAP_OFFSET) == 1u64
+    assert null_bitmap_len(8u64, CLIENT_NULL_BITMAP_OFFSET) == 1u64
+    assert null_bitmap_len(9u64, CLIENT_NULL_BITMAP_OFFSET) == 2u64
+
+    // Out-of-range TINY signed (128) and unsigned (256) rejected cleanly
+    let w: Writer = Writer.new()
+    let r1: Result<(), MysqlError> = try encode_binary_value(mut w, .Int(128i64), .Tiny, false)
+    assert r1 is .Err(MysqlError.ValueOutOfRange)
+    let r2: Result<(), MysqlError> = try encode_binary_value(mut w, .UInt(256u64), .Tiny, true)
+    assert r2 is .Err(MysqlError.ValueOutOfRange)
+    let r3: Result<(), MysqlError> = try encode_binary_value(mut w, .Float(1.0f32), .LongLong, false)
+    assert r3 is .Err(MysqlError.TypeMismatch)
+}

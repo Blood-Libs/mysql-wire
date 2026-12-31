@@ -1,0 +1,54 @@
+/// Error taxonomy for MySQL / MariaDB wire protocol v10 codecs.
+///
+/// All error values are `@derive(Copy, Eq, Show)` and allocate zero heap memory
+/// so zero-allocation readers and `@budget(max_heap_allocs: 0)` tests stay
+/// allocation-free on both success and failure paths.
+namespace mysql_wire
+
+/// All recoverable decode/encode errors across MySQL packet framing, handshake,
+/// control/command packets, column metadata, and text/binary result set rows.
+@derive(Copy, Eq, Show)
+pub enum MysqlError {
+    /// Input ended before the required number of bytes were available.
+    UnexpectedEof { pub offset: u64, pub needed: u64 }
+    /// Length-encoded integer started with an invalid prefix byte (`0xFB` or `0xFF`).
+    InvalidLenencPrefix { pub offset: u64, pub byte: u8 }
+    /// Encountered `0xFB` (`NULL`) in a non-nullable length-encoded field.
+    UnexpectedNull { pub offset: u64 }
+    /// Packet leading marker byte did not match the expected packet type.
+    InvalidPacketHeader { pub raw: u8, pub expected: u8 }
+    /// Handshake packet did not advertise MySQL Protocol v10 (`10`).
+    InvalidProtocolVersion { pub version: u8 }
+    /// Multi-packet reassembly observed a non-contiguous `sequence_id`.
+    InvalidSequenceId { pub expected: u8, pub got: u8 }
+    /// Packet payload or reassembled message exceeded configured byte limit.
+    PacketTooLarge { pub size: u64, pub limit: u64 }
+    /// Unrecognized MySQL `ColumnType` wire discriminator byte.
+    InvalidColumnType { pub raw: u8 }
+    /// Unrecognized MySQL command byte (`COM_*`).
+    InvalidCommand { pub raw: u8 }
+    /// Unrecognized `SessionStateType` byte inside an `OK` packet session tracker.
+    InvalidSessionStateType { pub raw: u8 }
+    /// `ColumnDefinition41` fixed-length fields length byte was not `0x0C`.
+    InvalidFixedFieldsLen { pub got: u8 }
+    /// Protocol 4.1 `ERR` packet did not contain `#` (`0x23`) before `sql_state`.
+    InvalidSqlStateMarker { pub got: u8 }
+    /// Binary `DATE`/`DATETIME`/`TIMESTAMP`/`TIME` length prefix was outside valid wire lengths.
+    InvalidTemporalLen { pub col_type: u8, pub len: u8 }
+    /// Boolean wire flag was neither `0` nor `1`.
+    InvalidBool { pub raw: u8 }
+    /// Byte slice was not valid UTF-8 starting at byte offset `at`.
+    InvalidUtf8 { pub at: u64 }
+    /// Expected a NUL (`0x00`) terminator byte before end of buffer.
+    MissingNullTerminator { pub offset: u64 }
+    /// Column or parameter value count did not match expected metadata count.
+    ColumnCountMismatch { pub expected: u64, pub got: u64 }
+    /// Unread bytes remained after decoding a complete packet or row.
+    TrailingBytes { pub remaining: u64 }
+    /// Column type is not supported for binary row/parameter encoding or decoding.
+    UnsupportedType { pub col_type: u8 }
+    /// Value variant did not match the target `ColumnType` during encoding.
+    TypeMismatch
+    /// Integer or field value fell outside the valid range for its wire encoding.
+    ValueOutOfRange
+}

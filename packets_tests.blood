@@ -1,0 +1,448 @@
+/// Unit tests and zero-allocation budget proofs for MySQL connection, auth,
+/// control, session tracking, and prepared statement packets (`packets.blood`).
+namespace mysql_wire
+
+priv fn pkt_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+test "handshake_v10_mysql8_and_mariadb_roundtrip" {
+    let caps: CapabilityFlags = CapabilityFlags.from_bits(
+        CLIENT_LONG_PASSWORD
+            | CLIENT_PROTOCOL_41
+            | CLIENT_TRANSACTIONS
+            | CLIENT_SECURE_CONNECTION
+            | CLIENT_PLUGIN_AUTH
+            | CLIENT_SESSION_TRACK
+            | CLIENT_DEPRECATE_EOF
+            | CLIENT_ZSTD_COMPRESSION_ALGORITHM
+            | MARIADB_CLIENT_EXTENDED_METADATA,
+    )
+    let hs: HandshakePacket = HandshakePacket {
+        protocol_version: PROTOCOL_VERSION_V10,
+        server_version: str_to_vec("8.4.3-0ubuntu0.24.04.1"),
+        connection_id: 1024u32,
+        auth_plugin_data_part_1: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8],
+        capabilities: caps,
+        charset: CHARSET_UTF8MB4_0900_AI_CI.to_u8(),
+        status_flags: StatusFlags.from_bits(SERVER_STATUS_AUTOCOMMIT),
+        auth_plugin_data_len: 21u8,
+        auth_plugin_data_part_2: .Some([
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 0u8,
+        ]),
+        auth_plugin_name: .Some(str_to_vec("caching_sha2_password")),
+    }
+
+    let w: Writer = Writer.new()
+    hs.encode(mut w)
+
+    let decoded: HandshakePacket = HandshakePacket.decode(w.as_bytes())?
+    assert decoded == hs
+    assert decoded.capabilities.mariadb_ext_u32() == 0x0000_0008u32
+    let nonce: Vec<u8> = decoded.nonce()
+    assert nonce.len() == 20u64
+    assert nonce[0u64] == 1u8 && nonce[19u64] == 20u8
+
+    // Missing trailing NUL on auth_plugin_name (documented MySQL server quirk)
+    let trimmed: [u8] = w.as_bytes()[0u64..w.len() - 1u64]
+    let decoded_trimmed: HandshakePacket = HandshakePacket.decode(trimmed)?
+    assert decoded_trimmed == hs
+
+    // Reject non-v10 protocol version
+    let bad_ver: [u8; 4] = [9u8, 0x35u8, 0x00u8, 0x00u8]
+    let got_bad_ver: bool = try {
+        let _ = decode_handshake_view(bad_ver)?
+        false
+    } catch {
+        MysqlError.InvalidProtocolVersion { version: 9u8 } => true,
+        _ => ?,
+    }
+    assert got_bad_ver
+}
+
+test "handshake_response_41_all_auth_modes_and_connect_attrs" {
+    // 1. CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA + DB + plugin + connect_attrs + zstd
+    let caps1: CapabilityFlags = CapabilityFlags.from_bits(
+        CLIENT_PROTOCOL_41
+            | CLIENT_SECURE_CONNECTION
+            | CLIENT_CONNECT_WITH_DB
+            | CLIENT_PLUGIN_AUTH
+            | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+            | CLIENT_CONNECT_ATTRS
+            | CLIENT_ZSTD_COMPRESSION_ALGORITHM
+            | CLIENT_DEPRECATE_EOF,
+    )
+    let attrs: Vec<ConnectAttr> = [
+        ConnectAttr { key: str_to_vec("_client_name"), value: str_to_vec("mysql_wire") },
+        ConnectAttr { key: str_to_vec("_client_version"), value: str_to_vec("0.1.0") },
+    ]
+    let hr1: HandshakeResponse41 = HandshakeResponse41 {
+        capabilities: caps1,
+        max_packet_size: 16_777_216u32,
+        charset: CHARSET_UTF8MB4_GENERAL_CI.to_u8(),
+        username: str_to_vec("app_user"),
+        auth_response: [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8],
+        database: .Some(str_to_vec("billing")),
+        auth_plugin_name: .Some(str_to_vec("caching_sha2_password")),
+        connect_attrs: move attrs,
+        zstd_compression_level: .Some(5u8),
+    }
+
+    let w: Writer = Writer.new()
+    hr1.encode(mut w)?
+    let dec1: HandshakeResponse41 = HandshakeResponse41.decode(w.as_bytes())?
+    assert dec1 == hr1
+
+    // 2. CLIENT_SECURE_CONNECTION (u8 length auth_response, no DB, no connect_attrs)
+    let caps2: CapabilityFlags = CapabilityFlags.from_bits(
+        CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH,
+    )
+    let hr2: HandshakeResponse41 = HandshakeResponse41 {
+        capabilities: caps2,
+        max_packet_size: 4_194_304u32,
+        charset: CHARSET_UTF8_GENERAL_CI.to_u8(),
+        username: str_to_vec("root"),
+        auth_response: [1u8, 2u8, 3u8, 4u8, 5u8],
+        database: .None,
+        auth_plugin_name: .Some(str_to_vec("mysql_native_password")),
+        connect_attrs: [],
+        zstd_compression_level: .None,
+    }
+    w.clear()
+    hr2.encode(mut w)?
+    let dec2: HandshakeResponse41 = HandshakeResponse41.decode(w.as_bytes())?
+    assert dec2 == hr2
+}
+
+test "ok_packet_with_session_track_and_gtids_vector" {
+    // Upstream MySQL 8.4 GTID vector: b"\x00\x28ed0c3572-cc98-11f1-ac96-7ac89c16d032:1-9"
+    let gtid_str: Vec<u8> = str_to_vec("ed0c3572-cc98-11f1-ac96-7ac89c16d032:1-9")
+    let changes: Vec<SessionStateChange> = [
+        .SystemVariables([
+            SessionSysVar { name: str_to_vec("time_zone"), value: str_to_vec("+00:00") },
+            SessionSysVar { name: str_to_vec("autocommit"), value: str_to_vec("ON") },
+        ]),
+        .Schema(str_to_vec("analytics")),
+        .IsTracked(true),
+        .Gtids(gtid_str.clone()),
+        .TransactionCharacteristics(str_to_vec("SET TRANSACTION READ ONLY;")),
+        .TransactionState(str_to_vec("________")),
+    ]
+    let sw: Writer = Writer.new()
+    encode_session_state_changes(changes, mut sw)
+    let dec_changes: Vec<SessionStateChange> = decode_session_state_changes(sw.as_bytes())?
+    assert dec_changes == changes
+
+    let caps: CapabilityFlags = CapabilityFlags.from_bits(
+        CLIENT_PROTOCOL_41 | CLIENT_SESSION_TRACK | CLIENT_DEPRECATE_EOF,
+    )
+    let ok: OkPacket = OkPacket {
+        header: 0x00u8,
+        affected_rows: 1250u64,
+        last_insert_id: 987_654_321u64,
+        status_flags: StatusFlags.from_bits(
+            SERVER_STATUS_AUTOCOMMIT | SERVER_SESSION_STATE_CHANGED,
+        ),
+        warnings: 2u16,
+        info: str_to_vec("Rows matched: 1250  Changed: 1250  Warnings: 2"),
+        session_state_changes: sw.into_vec(),
+    }
+    let w: Writer = Writer.new()
+    ok.encode(caps, mut w)
+    let dec_ok: OkPacket = OkPacket.decode(w.as_bytes(), caps)?
+    assert dec_ok == ok
+
+    // ResultSet terminator OK packet (header 0xFE when CLIENT_DEPRECATE_EOF is active)
+    let ok_term: OkPacket = OkPacket {
+        header: 0xFEu8,
+        affected_rows: 0u64,
+        last_insert_id: 0u64,
+        status_flags: StatusFlags.from_bits(SERVER_STATUS_AUTOCOMMIT),
+        warnings: 0u16,
+        info: [],
+        session_state_changes: [],
+    }
+    w.clear()
+    ok_term.encode(caps, mut w)
+    assert w.len() == 7u64
+    let dec_term: OkPacket = OkPacket.decode(w.as_bytes(), caps)?
+    assert dec_term == ok_term
+}
+
+test "err_packet_and_eof_packet_wire_ordering" {
+    let caps41: CapabilityFlags = CapabilityFlags.from_bits(CLIENT_PROTOCOL_41)
+
+    // ERR_Packet 4.1
+    let err: ErrPacket = ErrPacket {
+        error_code: 1146u16,
+        sql_state: .Some(SqlState.from_bytes([0x34u8, 0x32u8, 0x53u8, 0x30u8, 0x32u8])), // "42S02"
+        error_message: str_to_vec("Table 'db.missing' doesn't exist"),
+    }
+    let w: Writer = Writer.new()
+    err.encode(caps41, mut w)
+    assert w.as_bytes()[0u64] == 0xFFu8
+    assert w.as_bytes()[3u64] == 0x23u8 // '#'
+    let dec_err: ErrPacket = ErrPacket.decode(w.as_bytes(), caps41)?
+    assert dec_err == err
+
+    // ERR_Packet legacy (pre-4.1: no '#' or sql_state)
+    let caps_old: CapabilityFlags = CapabilityFlags.empty()
+    let err_old: ErrPacket = ErrPacket {
+        error_code: 1045u16,
+        sql_state: .None,
+        error_message: str_to_vec("Access denied"),
+    }
+    w.clear()
+    err_old.encode(caps_old, mut w)
+    let dec_old: ErrPacket = ErrPacket.decode(w.as_bytes(), caps_old)?
+    assert dec_old == err_old
+
+    // EOF_Packet: warnings (0x0003) MUST precede status_flags (0x0002)
+    let eof: EofPacket = EofPacket {
+        warnings: 3u16,
+        status_flags: StatusFlags.from_bits(SERVER_STATUS_AUTOCOMMIT),
+    }
+    w.clear()
+    encode_eof_packet(eof, caps41, mut w)
+    assert pkt_bytes_eq(w.as_bytes(), [0xFEu8, 0x03u8, 0x00u8, 0x02u8, 0x00u8])
+    let dec_eof: EofPacket = decode_eof_packet(w.as_bytes(), caps41)?
+    assert dec_eof == eof
+}
+
+test "command_and_auth_packets_roundtrip" {
+    let w: Writer = Writer.new()
+
+    // ComQuery
+    let q: ComQuery = ComQuery { sql: str_to_vec("SELECT id, name FROM orders WHERE id = 1") }
+    q.encode(mut w)
+    assert ComQuery.decode(w.as_bytes())? == q
+
+    // ComInitDb
+    w.clear()
+    let init_db: ComInitDb = ComInitDb { schema: str_to_vec("production") }
+    init_db.encode(mut w)
+    assert ComInitDb.decode(w.as_bytes())? == init_db
+
+    // ComPing & ComQuit
+    w.clear()
+    ComPing.encode(mut w)
+    assert pkt_bytes_eq(w.as_bytes(), [0x0Eu8])
+    let _ = ComPing.decode(w.as_bytes())?
+
+    w.clear()
+    ComQuit.encode(mut w)
+    assert pkt_bytes_eq(w.as_bytes(), [0x01u8])
+    let _ = ComQuit.decode(w.as_bytes())?
+
+    // ComStmtPrepare
+    w.clear()
+    let prep: ComStmtPrepare = ComStmtPrepare { sql: str_to_vec("SELECT ? + ?") }
+    prep.encode(mut w)
+    assert ComStmtPrepare.decode(w.as_bytes())? == prep
+
+    // ComStmtPrepareOk upstream vector: b"\x00\x01\x00\x00\x00\x01\x00\x02\x00\x00\x00\x00"
+    let sp_vec: [u8; 12] = [0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let sp: ComStmtPrepareOk = ComStmtPrepareOk.decode(sp_vec)?
+    assert sp.statement_id == 1u32 && sp.num_columns == 1u16 && sp.num_params == 2u16 && sp.warning_count == 0u16
+    w.clear()
+    sp.encode(mut w)
+    assert pkt_bytes_eq(w.as_bytes(), sp_vec)
+
+    // ComStmtClose
+    w.clear()
+    let cls: ComStmtClose = ComStmtClose { statement_id: 99u32 }
+    cls.encode(mut w)
+    assert pkt_bytes_eq(w.as_bytes(), [0x19u8, 99u8, 0u8, 0u8, 0u8])
+    assert ComStmtClose.decode(w.as_bytes())? == cls
+
+    // AuthSwitchRequest, AuthSwitchResponse, AuthMoreData
+    w.clear()
+    let asr: AuthSwitchRequest = AuthSwitchRequest {
+        plugin_name: str_to_vec("mysql_native_password"),
+        plugin_data: [1u8, 2u8, 3u8, 4u8, 0u8],
+    }
+    asr.encode(mut w)
+    assert AuthSwitchRequest.decode(w.as_bytes())? == asr
+
+    w.clear()
+    let resp: AuthSwitchResponse = AuthSwitchResponse { data: [0x11u8, 0x22u8, 0x33u8] }
+    resp.encode(mut w)
+    assert AuthSwitchResponse.decode(w.as_bytes()) == resp
+
+    w.clear()
+    let more: AuthMoreData = AuthMoreData { data: [0x03u8] }
+    more.encode(mut w)
+    assert AuthMoreData.decode(w.as_bytes())? == more
+}
+
+test "com_stmt_execute_null_bitmap_and_bound_flags" {
+    let ptypes: Vec<ParamTypeDef> = [
+        ParamTypeDef.new(.LongLong, false),
+        ParamTypeDef.new(.LongLong, true),
+        ParamTypeDef.new(.VarString, false),
+        ParamTypeDef.new(.Null, false),
+        ParamTypeDef.new(.Double, false),
+        ParamTypeDef.new(.Float, false),
+        ParamTypeDef.new(.Datetime, false),
+        ParamTypeDef.new(.Time, false),
+        ParamTypeDef.new(.Tiny, true),
+        ParamTypeDef.new(.Short, false),
+    ]
+    let pvals: Vec<Value> = [
+        .Int(-987_654_321i64),
+        .UInt(0xF000_0000_0000_0042u64),
+        .Bytes(str_to_vec("hello-stmt")),
+        .Null,
+        .Double(-64.25),
+        .Float(3.5f32),
+        .Date(MysqlDateTime.new(2026u16, 12u8, 31u8, 23u8, 59u8, 58u8, 123_456u32)),
+        .Time(MysqlTime.new(true, 2u32, 4u8, 5u8, 6u8, 789u32)),
+        .UInt(250u64),
+        .Null,
+    ]
+    let cmd: ComStmtExecute = ComStmtExecute {
+        statement_id: 42u32,
+        flags: CursorType.from_bits(CURSOR_TYPE_READ_ONLY),
+        iteration_count: 1u32,
+        new_params_bound: true,
+        param_types: ptypes.clone(),
+        params: pvals.clone(),
+    }
+
+    let w: Writer = Writer.new()
+    cmd.encode(mut w)?
+    // Client NULL bitmap offset 0 for 10 params => 2 bytes; NULL at index 3 (bit 3 = 0x08) and index 9 (byte 1 bit 1 = 0x02)
+    assert w.as_bytes()[10u64] == 0x08u8
+    assert w.as_bytes()[11u64] == 0x02u8
+    assert w.as_bytes()[12u64] == 0x01u8 // new_params_bound = 1
+
+    let decoded: ComStmtExecute = ComStmtExecute.decode(w.as_bytes(), 10u64, [])?
+    assert decoded == cmd
+
+    // Reuse with new_params_bound = false (omits type array on wire, decodes using cached_types)
+    let cmd_reused: ComStmtExecute = ComStmtExecute {
+        statement_id: 42u32,
+        flags: CursorType.none(),
+        iteration_count: 1u32,
+        new_params_bound: false,
+        param_types: ptypes.clone(),
+        params: move pvals,
+    }
+    w.clear()
+    cmd_reused.encode(mut w)?
+    assert w.as_bytes()[12u64] == 0x00u8
+    let dec_reused: ComStmtExecute = ComStmtExecute.decode(w.as_bytes(), 10u64, ptypes)?
+    assert dec_reused == cmd_reused
+}
+
+@budget(max_heap_allocs: 0)
+priv fn control_packets_zero_alloc(
+    hs_buf: [u8],
+    ok_buf: [u8],
+    err_buf: [u8],
+    eof_buf: [u8],
+    caps: CapabilityFlags,
+) -> u64 fails { MysqlError } {
+    let hs: HandshakeView = decode_handshake_view(hs_buf)?
+    let ok: OkPacketView = decode_ok_packet_view(ok_buf, caps)?
+    let er: ErrPacketView = decode_err_packet_view(err_buf, caps)?
+    let ef: EofPacket = decode_eof_packet(eof_buf, caps)?
+    hs.connection_id.to_u64()
+        + hs.server_version.len
+        + ok.affected_rows
+        + ok.info.len
+        + er.error_code.to_u64()
+        + ef.warnings.to_u64()
+}
+
+test "control_packets_zero_heap_allocs_budget" {
+    let caps: CapabilityFlags = CapabilityFlags.from_bits(
+        CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_SESSION_TRACK,
+    )
+    let hs: HandshakePacket = HandshakePacket {
+        protocol_version: 10u8,
+        server_version: str_to_vec("8.0.40"),
+        connection_id: 77u32,
+        auth_plugin_data_part_1: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8],
+        capabilities: caps,
+        charset: 45u8,
+        status_flags: StatusFlags.from_bits(SERVER_STATUS_AUTOCOMMIT),
+        auth_plugin_data_len: 21u8,
+        auth_plugin_data_part_2: .Some([9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 0u8]),
+        auth_plugin_name: .Some(str_to_vec("caching_sha2_password")),
+    }
+    let ok: OkPacket = OkPacket {
+        header: 0x00u8,
+        affected_rows: 10u64,
+        last_insert_id: 1u64,
+        status_flags: StatusFlags.from_bits(SERVER_STATUS_AUTOCOMMIT),
+        warnings: 0u16,
+        info: str_to_vec("ok"),
+        session_state_changes: [],
+    }
+    let err: ErrPacket = ErrPacket {
+        error_code: 1064u16,
+        sql_state: .Some(SqlState.from_bytes([0x34u8, 0x32u8, 0x30u8, 0x30u8, 0x30u8])),
+        error_message: str_to_vec("syntax error"),
+    }
+    let eof: EofPacket = EofPacket {
+        warnings: 4u16,
+        status_flags: StatusFlags.from_bits(SERVER_STATUS_AUTOCOMMIT),
+    }
+
+    let w_hs: Writer = Writer.new()
+    hs.encode(mut w_hs)
+    let w_ok: Writer = Writer.new()
+    ok.encode(caps, mut w_ok)
+    let w_err: Writer = Writer.new()
+    err.encode(caps, mut w_err)
+    let w_eof: Writer = Writer.new()
+    encode_eof_packet(eof, caps, mut w_eof)
+
+    let total: u64 = control_packets_zero_alloc(
+        w_hs.as_bytes(),
+        w_ok.as_bytes(),
+        w_err.as_bytes(),
+        w_eof.as_bytes(),
+        caps,
+    )?
+    // 77 + 6 + 10 + 2 + 1064 + 4 = 1163
+    assert total == 1163u64
+}
+
+test "ok_packet_eof_info_fallback_and_com_stmt_execute_zero_params" {
+    // OK packet without CLIENT_SESSION_TRACK with raw EOF info string ("Records: 2")
+    let raw_ok: [u8; 17] = [
+        0x00u8, 0x02u8, 0x00u8,
+        0x02u8, 0x00u8, 0x00u8, 0x00u8,
+        0x52u8, 0x65u8, 0x63u8, 0x6Fu8, 0x72u8, 0x64u8, 0x73u8, 0x3Au8, 0x20u8, 0x32u8,
+    ]
+    let caps41: CapabilityFlags = CapabilityFlags.from_bits(CLIENT_PROTOCOL_41)
+    let ok: OkPacket = OkPacket.decode(raw_ok, caps41)?
+    assert ok.affected_rows == 2u64
+    assert pkt_bytes_eq(ok.info, str_to_vec("Records: 2"))
+
+    // COM_STMT_EXECUTE with 0 params is exactly 10 bytes (no bitmap, no bound flag)
+    let cmd0: ComStmtExecute = ComStmtExecute {
+        statement_id: 7u32,
+        flags: CursorType.none(),
+        iteration_count: 1u32,
+        new_params_bound: false,
+        param_types: [],
+        params: [],
+    }
+    let w: Writer = Writer.new()
+    cmd0.encode(mut w)?
+    assert w.len() == 10u64
+    assert ComStmtExecute.decode(w.as_bytes(), 0u64, [])? == cmd0
+}

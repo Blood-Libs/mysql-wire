@@ -1,0 +1,826 @@
+/// MySQL ResultSet metadata (`ColumnDefinition41`, zero-copy `ColumnDefinition41View`),
+/// Text Protocol rows (`TextRowRef`, `decode_text_row`, `encode_text_row`),
+/// Binary Protocol rows (`BinaryRowCursor`, `decode_binary_row`, `encode_binary_row`),
+/// NULL-bitmap helpers, and full MySQL `Value` / zero-copy `BinaryValueRef` codecs.
+namespace mysql_wire
+
+// ---------------------------------------------------------------------------
+// ColumnDefinition41 (zero-copy view + owned struct)
+// ---------------------------------------------------------------------------
+
+/// Compact `@derive(Copy)` column descriptor needed to decode Binary ResultSet rows
+/// without retaining owned column name buffers.
+@derive(Copy, Eq, Show)
+pub struct ColumnMetaLite {
+    pub column_type: ColumnType
+    pub flags: ColumnFlags
+}
+
+@inline(always)
+pub fn ColumnMetaLite.new(column_type: ColumnType, flags: ColumnFlags) -> ColumnMetaLite {
+    ColumnMetaLite { column_type, flags }
+}
+
+@inline(always)
+pub fn ColumnMetaLite.is_unsigned(m: ColumnMetaLite) -> bool {
+    m.flags.is_unsigned()
+}
+
+/// Zero-copy decoded view of a `Protocol::ColumnDefinition41` packet.
+/// Performs zero heap allocations; string fields are `Span`s into the caller's packet payload.
+@derive(Eq, Show)
+pub struct ColumnDefinition41View {
+    pub catalog: Span
+    pub schema: Span
+    pub table: Span
+    pub org_table: Span
+    pub name: Span
+    pub org_name: Span
+    pub charset: u16
+    pub column_length: u32
+    pub column_type: ColumnType
+    pub flags: ColumnFlags
+    pub decimals: u8
+    pub default_values: Option<Span>
+}
+
+@inline(always)
+pub fn ColumnDefinition41View.to_meta_lite(v: ColumnDefinition41View) -> ColumnMetaLite {
+    ColumnMetaLite { column_type: v.column_type, flags: v.flags }
+}
+
+@inline(always)
+pub fn ColumnDefinition41View.catalog_bytes(v: ColumnDefinition41View, src: [u8]) -> [u8] {
+    v.catalog.slice(src)
+}
+
+@inline(always)
+pub fn ColumnDefinition41View.schema_bytes(v: ColumnDefinition41View, src: [u8]) -> [u8] {
+    v.schema.slice(src)
+}
+
+@inline(always)
+pub fn ColumnDefinition41View.table_bytes(v: ColumnDefinition41View, src: [u8]) -> [u8] {
+    v.table.slice(src)
+}
+
+@inline(always)
+pub fn ColumnDefinition41View.org_table_bytes(v: ColumnDefinition41View, src: [u8]) -> [u8] {
+    v.org_table.slice(src)
+}
+
+@inline(always)
+pub fn ColumnDefinition41View.name_bytes(v: ColumnDefinition41View, src: [u8]) -> [u8] {
+    v.name.slice(src)
+}
+
+@inline(always)
+pub fn ColumnDefinition41View.org_name_bytes(v: ColumnDefinition41View, src: [u8]) -> [u8] {
+    v.org_name.slice(src)
+}
+
+/// Owned representation of a `Protocol::ColumnDefinition41` packet.
+@derive(Eq, Show)
+pub struct ColumnDefinition41 {
+    pub catalog: Vec<u8>
+    pub schema: Vec<u8>
+    pub table: Vec<u8>
+    pub org_table: Vec<u8>
+    pub name: Vec<u8>
+    pub org_name: Vec<u8>
+    pub charset: u16
+    pub column_length: u32
+    pub column_type: ColumnType
+    pub flags: ColumnFlags
+    pub decimals: u8
+    pub default_values: Option<Vec<u8>>
+}
+
+/// Materialize an owned `ColumnDefinition41` from a zero-copy view and its source buffer.
+pub fn ColumnDefinition41View.to_owned(v: ColumnDefinition41View, src: [u8]) -> ColumnDefinition41 {
+    let dv: Option<Vec<u8>> = match v.default_values {
+        .Some(sp) => .Some(sp.to_vec(src)),
+        .None => .None,
+    }
+    ColumnDefinition41 {
+        catalog: v.catalog.to_vec(src),
+        schema: v.schema.to_vec(src),
+        table: v.table.to_vec(src),
+        org_table: v.org_table.to_vec(src),
+        name: v.name.to_vec(src),
+        org_name: v.org_name.to_vec(src),
+        charset: v.charset,
+        column_length: v.column_length,
+        column_type: v.column_type,
+        flags: v.flags,
+        decimals: v.decimals,
+        default_values: move dv,
+    }
+}
+
+@inline(always)
+pub fn ColumnDefinition41.to_meta_lite(c: ColumnDefinition41) -> ColumnMetaLite {
+    ColumnMetaLite { column_type: c.column_type, flags: c.flags }
+}
+
+priv fn decode_col41_inner(
+    payload: [u8],
+    expect_default_values: bool,
+) -> ColumnDefinition41View fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let catalog: Span = r.read_lenenc_span()?
+    let schema: Span = r.read_lenenc_span()?
+    let table: Span = r.read_lenenc_span()?
+    let org_table: Span = r.read_lenenc_span()?
+    let name: Span = r.read_lenenc_span()?
+    let org_name: Span = r.read_lenenc_span()?
+
+    let fixed_len: u8 = r.read_u8()?
+    if fixed_len != 0x0Cu8 {
+        fail .InvalidFixedFieldsLen { got: fixed_len }
+    }
+    let charset: u16 = r.read_u16_le()?
+    let column_length: u32 = r.read_u32_le()?
+    let column_type: ColumnType = ColumnType.from_u8(r.read_u8()?)?
+    let flags: ColumnFlags = ColumnFlags.from_bits(r.read_u16_le()?)
+    let decimals: u8 = r.read_u8()?
+    r.skip(2u64)? // 2-byte filler [0x00, 0x00]
+
+    let default_values: Option<Span> = if expect_default_values && !r.is_empty() {
+        r.read_lenenc_span_opt()?
+    } else {
+        .None
+    }
+    r.expect_eof()?
+
+    ColumnDefinition41View {
+        catalog,
+        schema,
+        table,
+        org_table,
+        name,
+        org_name,
+        charset,
+        column_length,
+        column_type,
+        flags,
+        decimals,
+        default_values,
+    }
+}
+
+/// Decode a `ColumnDefinition41` packet with zero heap allocations.
+@inline
+pub fn decode_column_definition_41_view(payload: [u8]) -> ColumnDefinition41View fails { MysqlError } {
+    decode_col41_inner(payload, false)?
+}
+
+/// Decode a `ColumnDefinition41` packet that may carry trailing `COM_FIELD_LIST` default values.
+@inline
+pub fn decode_column_definition_41_view_with_defaults(
+    payload: [u8],
+) -> ColumnDefinition41View fails { MysqlError } {
+    decode_col41_inner(payload, true)?
+}
+
+/// Decode an owned `ColumnDefinition41` packet.
+pub fn ColumnDefinition41.decode(payload: [u8]) -> ColumnDefinition41 fails { MysqlError } {
+    let view: ColumnDefinition41View = decode_column_definition_41_view(payload)?
+    view.to_owned(payload)
+}
+
+/// Decode an owned `ColumnDefinition41` packet with optional `COM_FIELD_LIST` default values.
+pub fn ColumnDefinition41.decode_with_defaults(payload: [u8]) -> ColumnDefinition41 fails { MysqlError } {
+    let view: ColumnDefinition41View = decode_column_definition_41_view_with_defaults(payload)?
+    view.to_owned(payload)
+}
+
+/// Encode a `ColumnDefinition41` packet payload into `w`.
+pub fn ColumnDefinition41.encode(c: ColumnDefinition41, mut w: Writer) {
+    w.write_lenenc_bytes(c.catalog)
+    w.write_lenenc_bytes(c.schema)
+    w.write_lenenc_bytes(c.table)
+    w.write_lenenc_bytes(c.org_table)
+    w.write_lenenc_bytes(c.name)
+    w.write_lenenc_bytes(c.org_name)
+    w.write_u8(0x0Cu8)
+    w.write_u16_le(c.charset)
+    w.write_u32_le(c.column_length)
+    w.write_u8(c.column_type.to_u8())
+    w.write_u16_le(c.flags.bits)
+    w.write_u8(c.decimals)
+    w.write_u16_le(0u16)
+    if c.default_values is .Some(dv) {
+        w.write_lenenc_bytes(dv)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NULL-bitmap helpers (offset 2 for Binary Rows, offset 0 for COM_STMT_EXECUTE)
+// ---------------------------------------------------------------------------
+
+/// Byte length of a MySQL NULL-bitmap for `count` fields and `bit_offset` (`2` server, `0` client).
+@inline(always)
+@overflow(wrap)
+pub fn null_bitmap_len(count: u64, bit_offset: u64) -> u64 {
+    (count + 7u64 + bit_offset) >> 3u64
+}
+
+/// Check whether field `col_idx` is NULL in `bitmap` using `bit_offset`.
+@inline(always)
+@overflow(wrap)
+pub fn null_bitmap_is_null(bitmap: [u8], col_idx: u64, bit_offset: u64) -> bool {
+    let bit_pos: u64 = col_idx + bit_offset
+    let byte_idx: u64 = bit_pos >> 3u64
+    let mask: u8 = 1u8 << (bit_pos & 7u64).to_u8()
+    (bitmap[byte_idx] & mask) != 0u8
+}
+
+/// Mark field `col_idx` as NULL in `bitmap` using `bit_offset`.
+@inline(always)
+@overflow(wrap)
+pub fn null_bitmap_set_null(mut bitmap: Vec<u8>, col_idx: u64, bit_offset: u64) {
+    let bit_pos: u64 = col_idx + bit_offset
+    let byte_idx: u64 = bit_pos >> 3u64
+    let mask: u8 = 1u8 << (bit_pos & 7u64).to_u8()
+    bitmap[byte_idx] = bitmap[byte_idx] | mask
+}
+
+// ---------------------------------------------------------------------------
+// Text ResultSet Row (zero-copy TextRowRef + owned encode/decode)
+// ---------------------------------------------------------------------------
+
+/// Single cell in a MySQL Text Protocol ResultSet row (`0xFB` NULL or zero-copy `Span`).
+@derive(Copy, Eq, Show)
+pub enum TextCell {
+    Null
+    Bytes(Span)
+}
+
+/// Zero-copy, `@derive(Copy)` streaming decoder for a MySQL Text Protocol ResultSet row.
+@derive(Copy)
+pub struct TextRowRef {
+    priv r: Reader
+    priv num_cols: u64
+    priv col_idx: u64
+}
+
+/// Initialize a zero-copy `TextRowRef` over `payload` expecting `num_cols` columns.
+@inline(always)
+pub fn TextRowRef.new(payload: [u8], num_cols: u64) -> TextRowRef {
+    TextRowRef {
+        r: Reader.new(payload),
+        num_cols,
+        col_idx: 0u64,
+    }
+}
+
+@inline(always)
+pub fn TextRowRef.num_columns(t: TextRowRef) -> u64 {
+    t.num_cols
+}
+
+@inline(always)
+pub fn TextRowRef.col_index(t: TextRowRef) -> u64 {
+    t.col_idx
+}
+
+@inline(always)
+pub fn TextRowRef.source(t: TextRowRef) -> [u8] {
+    t.r.source()
+}
+
+/// Decode the next text column (`0xFB` -> `TextCell.Null`, else length-encoded bytes).
+@inline
+pub fn TextRowRef.next_cell(mut t: TextRowRef) -> TextCell fails { MysqlError } {
+    if t.col_idx >= t.num_cols {
+        fail .ColumnCountMismatch { expected: t.num_cols, got: t.col_idx + 1u64 }
+    }
+    let lead: u8 = t.r.peek_u8()?
+    t.col_idx += 1u64
+    if lead == 0xFBu8 {
+        t.r.skip(1u64)?
+        .Null
+    } else {
+        .Bytes(t.r.read_lenenc_span()?)
+    }
+}
+
+/// Verify all `num_cols` columns were read and no trailing bytes remain.
+@inline(always)
+pub fn TextRowRef.finish(t: TextRowRef) fails { MysqlError } {
+    if t.col_idx != t.num_cols {
+        fail .ColumnCountMismatch { expected: t.num_cols, got: t.col_idx }
+    }
+    t.r.expect_eof()?
+}
+
+/// Decode a full Text Protocol ResultSet row into owned optional byte vectors.
+pub fn decode_text_row(payload: [u8], num_cols: u64) -> Vec<Option<Vec<u8>>> fails { MysqlError } {
+    let row: TextRowRef = TextRowRef.new(payload, num_cols)
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(num_cols)
+    let i: u64 = 0u64
+    while i < num_cols {
+        match row.next_cell()? {
+            .Null => out.push(.None),
+            .Bytes(sp) => out.push(.Some(sp.to_vec(payload))),
+        }
+        i += 1u64
+    }
+    row.finish()?
+    out
+}
+
+/// Encode a Text Protocol ResultSet row (`None` -> `0xFB`, `Some(b)` -> `lenenc_bytes`).
+pub fn encode_text_row(mut w: Writer, cells: [Option<Vec<u8>>]) {
+    let i: u64 = 0u64
+    while i < cells.len() {
+        match cells[i] {
+            .None => w.write_u8(0xFBu8),
+            .Some(b) => w.write_lenenc_bytes(b),
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value & Zero-copy BinaryValueRef
+// ---------------------------------------------------------------------------
+
+/// Zero-copy `@derive(Copy)` MySQL binary value decoded directly from `[u8]`.
+@derive(Copy, Eq, Show)
+pub enum BinaryValueRef {
+    Null
+    Bytes(Span)
+    Int(i64)
+    UInt(u64)
+    Float(f32)
+    Double(f64)
+    Date(MysqlDateTime)
+    Time(MysqlTime)
+}
+
+/// Owned MySQL value representation used by Binary ResultSets and `COM_STMT_EXECUTE`.
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    Bytes(Vec<u8>)
+    Int(i64)
+    UInt(u64)
+    Float(f32)
+    Double(f64)
+    Date(MysqlDateTime)
+    Time(MysqlTime)
+}
+
+/// Materialize an owned `Value` from a zero-copy `BinaryValueRef` and source slice.
+pub fn BinaryValueRef.to_owned(v: BinaryValueRef, src: [u8]) -> Value {
+    match v {
+        .Null => .Null,
+        .Bytes(sp) => .Bytes(sp.to_vec(src)),
+        .Int(x) => .Int(x),
+        .UInt(x) => .UInt(x),
+        .Float(x) => .Float(x),
+        .Double(x) => .Double(x),
+        .Date(d) => .Date(d),
+        .Time(t) => .Time(t),
+    }
+}
+
+/// Decode a MySQL binary `DATE`, `NEWDATE`, `DATETIME`, or `TIMESTAMP` value with strict length checks.
+@inline
+pub fn decode_binary_datetime(mut r: Reader, col_type: ColumnType) -> MysqlDateTime fails { MysqlError } {
+    let len: u8 = r.read_u8()?
+    let valid: bool = match col_type {
+        .Date | .NewDate => len == 0u8 || len == 4u8,
+        .Datetime | .Timestamp => len == 0u8 || len == 4u8 || len == 7u8 || len == 11u8,
+        _ => false,
+    }
+    if !valid {
+        fail .InvalidTemporalLen { col_type: col_type.to_u8(), len }
+    }
+    if r.remaining() < len.to_u64() {
+        fail .UnexpectedEof { offset: r.pos(), needed: len.to_u64() }
+    }
+    if len == 0u8 {
+        return MysqlDateTime.zero()
+    }
+    let year: u16 = r.read_u16_le()?
+    let month: u8 = r.read_u8()?
+    let day: u8 = r.read_u8()?
+    if len == 4u8 {
+        return MysqlDateTime.date(year, month, day)
+    }
+    let hour: u8 = r.read_u8()?
+    let minute: u8 = r.read_u8()?
+    let second: u8 = r.read_u8()?
+    if len == 7u8 {
+        return MysqlDateTime.new(year, month, day, hour, minute, second, 0u32)
+    }
+    let microsecond: u32 = r.read_u32_le()?
+    MysqlDateTime.new(year, month, day, hour, minute, second, microsecond)
+}
+
+/// Decode a MySQL binary `TIME` duration value with strict length (`0`, `8`, or `12`) and sign checks.
+@inline
+pub fn decode_binary_time(mut r: Reader) -> MysqlTime fails { MysqlError } {
+    let len: u8 = r.read_u8()?
+    if len != 0u8 && len != 8u8 && len != 12u8 {
+        fail .InvalidTemporalLen { col_type: ColumnType.Time.to_u8(), len }
+    }
+    if r.remaining() < len.to_u64() {
+        fail .UnexpectedEof { offset: r.pos(), needed: len.to_u64() }
+    }
+    if len == 0u8 {
+        return MysqlTime.zero()
+    }
+    let sign_byte: u8 = r.read_u8()?
+    if sign_byte != 0u8 && sign_byte != 1u8 {
+        fail .InvalidBool { raw: sign_byte }
+    }
+    let is_negative: bool = sign_byte == 1u8
+    let days: u32 = r.read_u32_le()?
+    let hour: u8 = r.read_u8()?
+    let minute: u8 = r.read_u8()?
+    let second: u8 = r.read_u8()?
+    let microsecond: u32 = if len == 12u8 { r.read_u32_le()? } else { 0u32 }
+    MysqlTime.new(is_negative, days, hour, minute, second, microsecond)
+}
+
+/// Decode one non-NULL MySQL binary value as a zero-copy `BinaryValueRef`.
+@inline
+pub fn decode_binary_value_ref(
+    mut r: Reader,
+    col_type: ColumnType,
+    flags: ColumnFlags,
+) -> BinaryValueRef fails { MysqlError } {
+    let unsigned: bool = flags.is_unsigned()
+    match col_type {
+        .Null => .Null,
+        .Tiny => {
+            if unsigned {
+                .UInt(r.read_u8()?.to_u64())
+            } else {
+                .Int(r.read_i8()?.to_i64())
+            }
+        },
+        .Short | .Year => {
+            if unsigned {
+                .UInt(r.read_u16_le()?.to_u64())
+            } else {
+                .Int(r.read_i16_le()?.to_i64())
+            }
+        },
+        .Long | .Int24 => {
+            if unsigned {
+                .UInt(r.read_u32_le()?.to_u64())
+            } else {
+                .Int(r.read_i32_le()?.to_i64())
+            }
+        },
+        .LongLong => {
+            if unsigned {
+                .UInt(r.read_u64_le()?)
+            } else {
+                .Int(r.read_i64_le()?)
+            }
+        },
+        .Float => .Float(r.read_f32_le()?),
+        .Double => .Double(r.read_f64_le()?),
+        .Date | .NewDate | .Datetime | .Timestamp => .Date(decode_binary_datetime(mut r, col_type)?),
+        .Time => .Time(decode_binary_time(mut r)?),
+        .String
+        | .VarString
+        | .Varchar
+        | .Blob
+        | .TinyBlob
+        | .MediumBlob
+        | .LongBlob
+        | .Decimal
+        | .NewDecimal
+        | .Json
+        | .Bit
+        | .Enum
+        | .Set
+        | .Geometry
+        | .Vector => .Bytes(r.read_lenenc_span()?),
+        _ => fail .UnsupportedType { col_type: col_type.to_u8() },
+    }
+}
+
+/// Encode a `MysqlDateTime` in canonical MySQL binary format (`0`, `4`, `7`, or `11` bytes + length byte).
+pub fn encode_binary_datetime(mut w: Writer, d: MysqlDateTime, date_only: bool) {
+    if date_only {
+        if d.year == 0u16 && d.month == 0u8 && d.day == 0u8 {
+            w.write_u8(0u8)
+        } else {
+            w.write_u8(4u8)
+            w.write_u16_le(d.year)
+            w.write_u8(d.month)
+            w.write_u8(d.day)
+        }
+        return
+    }
+    let len: u8 = d.wire_payload_len()
+    w.write_u8(len)
+    if len >= 4u8 {
+        w.write_u16_le(d.year)
+        w.write_u8(d.month)
+        w.write_u8(d.day)
+    }
+    if len >= 7u8 {
+        w.write_u8(d.hour)
+        w.write_u8(d.minute)
+        w.write_u8(d.second)
+    }
+    if len == 11u8 {
+        w.write_u32_le(d.microsecond)
+    }
+}
+
+/// Encode a `MysqlTime` in canonical MySQL binary format (`0`, `8`, or `12` bytes + length byte).
+pub fn encode_binary_time(mut w: Writer, t: MysqlTime) {
+    let len: u8 = t.wire_payload_len()
+    w.write_u8(len)
+    if len >= 8u8 {
+        w.write_u8(if t.is_negative { 1u8 } else { 0u8 })
+        w.write_u32_le(t.days)
+        w.write_u8(t.hour)
+        w.write_u8(t.minute)
+        w.write_u8(t.second)
+    }
+    if len == 12u8 {
+        w.write_u32_le(t.microsecond)
+    }
+}
+
+priv fn value_as_u64_exact(val: Value) -> u64 fails { MysqlError } {
+    match val {
+        .UInt(u) => u,
+        .Int(i) => {
+            if i < 0i64 { fail .ValueOutOfRange }
+            i.to_u64()
+        },
+        _ => fail .TypeMismatch,
+    }
+}
+
+priv fn value_as_i64_exact(val: Value) -> i64 fails { MysqlError } {
+    match val {
+        .Int(i) => i,
+        .UInt(u) => {
+            if u > 0x7FFF_FFFF_FFFF_FFFFu64 { fail .ValueOutOfRange }
+            u.to_i64()
+        },
+        _ => fail .TypeMismatch,
+    }
+}
+
+/// Encode one non-NULL `Value` according to `(col_type, is_unsigned)` in MySQL binary protocol.
+pub fn encode_binary_value(
+    mut w: Writer,
+    val: Value,
+    col_type: ColumnType,
+    is_unsigned: bool,
+) fails { MysqlError } {
+    if val is .Null {
+        return
+    }
+    match col_type {
+        .Null => return,
+        .Tiny => {
+            if is_unsigned {
+                let u: u64 = value_as_u64_exact(val)?
+                if u > 255u64 { fail .ValueOutOfRange }
+                w.write_u8(u.to_u8())
+            } else {
+                let i: i64 = value_as_i64_exact(val)?
+                if i < -128i64 || i > 127i64 { fail .ValueOutOfRange }
+                w.write_i8(i.to_i8())
+            }
+        },
+        .Short | .Year => {
+            if is_unsigned {
+                let u: u64 = value_as_u64_exact(val)?
+                if u > 65_535u64 { fail .ValueOutOfRange }
+                w.write_u16_le(u.to_u16())
+            } else {
+                let i: i64 = value_as_i64_exact(val)?
+                if i < -32_768i64 || i > 32_767i64 { fail .ValueOutOfRange }
+                w.write_i16_le(i.to_i16())
+            }
+        },
+        .Long | .Int24 => {
+            if is_unsigned {
+                let u: u64 = value_as_u64_exact(val)?
+                if u > 0xFFFF_FFFFu64 { fail .ValueOutOfRange }
+                w.write_u32_le(u.to_u32())
+            } else {
+                let i: i64 = value_as_i64_exact(val)?
+                if i < -2_147_483_648i64 || i > 2_147_483_647i64 { fail .ValueOutOfRange }
+                w.write_i32_le(i.to_i32())
+            }
+        },
+        .LongLong => {
+            if is_unsigned {
+                w.write_u64_le(value_as_u64_exact(val)?)
+            } else {
+                w.write_i64_le(value_as_i64_exact(val)?)
+            }
+        },
+        .Float => {
+            match val {
+                .Float(f) => w.write_f32_le(f),
+                _ => fail .TypeMismatch,
+            }
+        },
+        .Double => {
+            match val {
+                .Double(d) => w.write_f64_le(d),
+                _ => fail .TypeMismatch,
+            }
+        },
+        .Date | .NewDate => {
+            match val {
+                .Date(d) => encode_binary_datetime(mut w, d, true),
+                _ => fail .TypeMismatch,
+            }
+        },
+        .Datetime | .Timestamp => {
+            match val {
+                .Date(d) => encode_binary_datetime(mut w, d, false),
+                _ => fail .TypeMismatch,
+            }
+        },
+        .Time => {
+            match val {
+                .Time(t) => encode_binary_time(mut w, t),
+                _ => fail .TypeMismatch,
+            }
+        },
+        .String
+        | .VarString
+        | .Varchar
+        | .Blob
+        | .TinyBlob
+        | .MediumBlob
+        | .LongBlob
+        | .Decimal
+        | .NewDecimal
+        | .Json
+        | .Bit
+        | .Enum
+        | .Set
+        | .Geometry
+        | .Vector => {
+            match val {
+                .Bytes(b) => w.write_lenenc_bytes(b),
+                _ => fail .TypeMismatch,
+            }
+        },
+        _ => fail .UnsupportedType { col_type: col_type.to_u8() },
+    }
+}
+
+/// Infer the default `(ColumnType, is_unsigned)` wire type for a `Value` (used by `COM_STMT_EXECUTE`).
+@inline
+pub fn Value.default_wire_type(v: Value) -> (ColumnType, bool) {
+    match v {
+        .Null => (.Null, false),
+        .Bytes(_) => (.VarString, false),
+        .Int(_) => (.LongLong, false),
+        .UInt(_) => (.LongLong, true),
+        .Float(_) => (.Float, false),
+        .Double(_) => (.Double, false),
+        .Date(_) => (.Datetime, false),
+        .Time(_) => (.Time, false),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary ResultSet Row (zero-copy BinaryRowCursor + owned encode/decode)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy, `@derive(Copy)` streaming decoder for a MySQL Binary Protocol ResultSet row
+/// (`0x00` packet header + server NULL-bitmap with 2-bit offset + typed binary fields).
+@derive(Copy)
+pub struct BinaryRowCursor {
+    priv r: Reader
+    priv bitmap: Span
+    priv num_cols: u64
+    priv col_idx: u64
+}
+
+/// Initialize a `BinaryRowCursor` from a binary row packet payload and column count.
+/// Validates the leading `0x00` header byte and ensures the NULL-bitmap fits in `payload`.
+@inline
+pub fn BinaryRowCursor.new(payload: [u8], num_cols: u64) -> BinaryRowCursor fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let hdr: u8 = r.read_u8()?
+    if hdr != 0x00u8 {
+        fail .InvalidPacketHeader { raw: hdr, expected: 0x00u8 }
+    }
+    let bm_len: u64 = null_bitmap_len(num_cols, SERVER_NULL_BITMAP_OFFSET)
+    let bitmap: Span = r.read_span(bm_len)?
+    BinaryRowCursor {
+        r,
+        bitmap,
+        num_cols,
+        col_idx: 0u64,
+    }
+}
+
+@inline(always)
+pub fn BinaryRowCursor.num_columns(c: BinaryRowCursor) -> u64 {
+    c.num_cols
+}
+
+@inline(always)
+pub fn BinaryRowCursor.col_index(c: BinaryRowCursor) -> u64 {
+    c.col_idx
+}
+
+@inline(always)
+pub fn BinaryRowCursor.source(c: BinaryRowCursor) -> [u8] {
+    c.r.source()
+}
+
+/// Return whether column `col_idx` is NULL in this binary row's server NULL-bitmap.
+@inline(always)
+pub fn BinaryRowCursor.is_null(c: BinaryRowCursor, col_idx: u64) -> bool {
+    null_bitmap_is_null(c.bitmap.slice(c.r.source()), col_idx, SERVER_NULL_BITMAP_OFFSET)
+}
+
+/// Decode the next binary column using its `(col_type, flags)` metadata without allocating.
+@inline
+pub fn BinaryRowCursor.next_value(
+    mut c: BinaryRowCursor,
+    col_type: ColumnType,
+    flags: ColumnFlags,
+) -> BinaryValueRef fails { MysqlError } {
+    if c.col_idx >= c.num_cols {
+        fail .ColumnCountMismatch { expected: c.num_cols, got: c.col_idx + 1u64 }
+    }
+    let idx: u64 = c.col_idx
+    c.col_idx = idx + 1u64
+    if c.is_null(idx) {
+        return .Null
+    }
+    decode_binary_value_ref(mut c.r, col_type, flags)?
+}
+
+/// Verify every column has been decoded and no trailing bytes remain in the row packet.
+@inline(always)
+pub fn BinaryRowCursor.finish(c: BinaryRowCursor) fails { MysqlError } {
+    if c.col_idx != c.num_cols {
+        fail .ColumnCountMismatch { expected: c.num_cols, got: c.col_idx }
+    }
+    c.r.expect_eof()?
+}
+
+/// Decode a complete Binary Protocol ResultSet row into owned `Value`s.
+pub fn decode_binary_row(payload: [u8], cols: [ColumnMetaLite]) -> Vec<Value> fails { MysqlError } {
+    let n: u64 = cols.len()
+    let cur: BinaryRowCursor = BinaryRowCursor.new(payload, n)?
+    let out: Vec<Value> = Vec.with_capacity<Value>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let meta: ColumnMetaLite = cols[i]
+        let vref: BinaryValueRef = cur.next_value(meta.column_type, meta.flags)?
+        out.push(vref.to_owned(payload))
+        i += 1u64
+    }
+    cur.finish()?
+    out
+}
+
+/// Encode a complete Binary Protocol ResultSet row (`0x00` + NULL-bitmap offset 2 + non-NULL values).
+pub fn encode_binary_row(
+    mut w: Writer,
+    cols: [ColumnMetaLite],
+    values: [Value],
+) fails { MysqlError } {
+    let n: u64 = cols.len()
+    if values.len() != n {
+        fail .ColumnCountMismatch { expected: n, got: values.len() }
+    }
+    w.write_u8(0x00u8)
+    let bm_len: u64 = null_bitmap_len(n, SERVER_NULL_BITMAP_OFFSET)
+    let bm: Vec<u8> = Vec.filled<u8>(bm_len, 0u8)
+    let i: u64 = 0u64
+    while i < n {
+        if values[i] is .Null {
+            null_bitmap_set_null(mut bm, i, SERVER_NULL_BITMAP_OFFSET)
+        }
+        i += 1u64
+    }
+    w.write_bytes(bm)
+    let j: u64 = 0u64
+    while j < n {
+        if !(values[j] is .Null) {
+            let meta: ColumnMetaLite = cols[j]
+            encode_binary_value(mut w, values[j], meta.column_type, meta.flags.is_unsigned())?
+        }
+        j += 1u64
+    }
+}

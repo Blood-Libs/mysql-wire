@@ -1,0 +1,1115 @@
+/// MySQL / MariaDB Connection, Authentication, Control, and Command Packets:
+/// - `HandshakePacket` (v10) & zero-copy `HandshakeView`
+/// - `HandshakeResponse41` (with `connect_attrs` & zstd level)
+/// - `OkPacket` & zero-copy `OkPacketView` + `SessionStateChange`
+/// - `ErrPacket` & zero-copy `ErrPacketView`
+/// - `EofPacket`
+/// - `ComQuery`, `ComStmtPrepare`, `ComStmtPrepareOk`, `ComStmtExecute`, `ComStmtClose`,
+///   `ComPing`, `ComQuit`, `ComInitDb`, `AuthSwitchRequest`, `AuthSwitchResponse`, `AuthMoreData`
+namespace mysql_wire
+
+// ---------------------------------------------------------------------------
+// Initial Handshake Packet v10 (zero-copy HandshakeView + owned HandshakePacket)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a MySQL Initial Handshake v10 packet (zero heap allocations).
+@derive(Eq, Show)
+pub struct HandshakeView {
+    pub protocol_version: u8
+    pub server_version: Span
+    pub connection_id: u32
+    pub auth_plugin_data_part_1: [u8; 8]
+    pub capabilities: CapabilityFlags
+    pub charset: u8
+    pub status_flags: StatusFlags
+    pub auth_plugin_data_len: u8
+    pub auth_plugin_data_part_2: Option<Span>
+    pub auth_plugin_name: Option<Span>
+}
+
+/// Owned representation of a MySQL Initial Handshake v10 packet.
+@derive(Eq, Show)
+pub struct HandshakePacket {
+    pub protocol_version: u8
+    pub server_version: Vec<u8>
+    pub connection_id: u32
+    pub auth_plugin_data_part_1: [u8; 8]
+    pub capabilities: CapabilityFlags
+    pub charset: u8
+    pub status_flags: StatusFlags
+    pub auth_plugin_data_len: u8
+    pub auth_plugin_data_part_2: Option<Vec<u8>>
+    pub auth_plugin_name: Option<Vec<u8>>
+}
+
+/// Decode a MySQL v10 Initial Handshake packet with zero heap allocations.
+pub fn decode_handshake_view(payload: [u8]) -> HandshakeView fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let protocol_version: u8 = r.read_u8()?
+    if protocol_version != PROTOCOL_VERSION_V10 {
+        fail .InvalidProtocolVersion { version: protocol_version }
+    }
+    let server_version: Span = r.read_nul_span()?
+    let connection_id: u32 = r.read_u32_le()?
+    let part1: [u8; 8] = r.read_u8x8()?
+    let _filler: u8 = r.read_u8()?
+    let cap_lower: u16 = r.read_u16_le()?
+    let charset: u8 = r.read_u8()?
+    let status_flags: StatusFlags = StatusFlags.from_bits(r.read_u16_le()?)
+    let cap_upper: u16 = r.read_u16_le()?
+    let auth_plugin_data_len: u8 = r.read_u8()?
+    r.skip(6u64)? // 6 reserved bytes
+    let mariadb_ext: u32 = r.read_u32_le()?
+
+    let capabilities: CapabilityFlags = CapabilityFlags.from_parts(cap_lower, cap_upper, mariadb_ext)
+
+    let part2: Option<Span> = if capabilities.contains(CLIENT_SECURE_CONNECTION) {
+        let rem_from_len: u64 = if auth_plugin_data_len > 8u8 {
+            (auth_plugin_data_len - 8u8).to_u64()
+        } else {
+            0u64
+        }
+        let len2: u64 = if rem_from_len > 13u64 { rem_from_len } else { 13u64 }
+        .Some(r.read_span(len2)?)
+    } else {
+        .None
+    }
+
+    let plugin_name: Option<Span> = if capabilities.contains(CLIENT_PLUGIN_AUTH) {
+        .Some(r.read_nul_or_eof_span())
+    } else {
+        .None
+    }
+
+    HandshakeView {
+        protocol_version,
+        server_version,
+        connection_id,
+        auth_plugin_data_part_1: part1,
+        capabilities,
+        charset,
+        status_flags,
+        auth_plugin_data_len,
+        auth_plugin_data_part_2: part2,
+        auth_plugin_name: plugin_name,
+    }
+}
+
+/// Materialize an owned `HandshakePacket` from a `HandshakeView`.
+pub fn HandshakeView.to_owned(v: HandshakeView, src: [u8]) -> HandshakePacket {
+    let p2: Option<Vec<u8>> = match v.auth_plugin_data_part_2 {
+        .Some(sp) => .Some(sp.to_vec(src)),
+        .None => .None,
+    }
+    let pname: Option<Vec<u8>> = match v.auth_plugin_name {
+        .Some(sp) => .Some(sp.to_vec(src)),
+        .None => .None,
+    }
+    HandshakePacket {
+        protocol_version: v.protocol_version,
+        server_version: v.server_version.to_vec(src),
+        connection_id: v.connection_id,
+        auth_plugin_data_part_1: v.auth_plugin_data_part_1,
+        capabilities: v.capabilities,
+        charset: v.charset,
+        status_flags: v.status_flags,
+        auth_plugin_data_len: v.auth_plugin_data_len,
+        auth_plugin_data_part_2: move p2,
+        auth_plugin_name: move pname,
+    }
+}
+
+/// Decode an owned `HandshakePacket` (v10).
+pub fn HandshakePacket.decode(payload: [u8]) -> HandshakePacket fails { MysqlError } {
+    let v: HandshakeView = decode_handshake_view(payload)?
+    v.to_owned(payload)
+}
+
+/// Concatenate auth scramble parts 1 and 2 (trimming any single trailing NUL byte from part 2).
+pub fn HandshakePacket.nonce(h: HandshakePacket) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(20u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out.push(h.auth_plugin_data_part_1[i])
+        i += 1u64
+    }
+    if h.auth_plugin_data_part_2 is .Some(p2) {
+        let len: u64 = if p2.len() > 0u64 && p2[p2.len() - 1u64] == 0u8 {
+            p2.len() - 1u64
+        } else {
+            p2.len()
+        }
+        let j: u64 = 0u64
+        while j < len {
+            out.push(p2[j])
+            j += 1u64
+        }
+    }
+    out
+}
+
+/// Encode a `HandshakePacket` (v10) into `w`.
+pub fn HandshakePacket.encode(h: HandshakePacket, mut w: Writer) {
+    w.write_u8(h.protocol_version)
+    w.write_nul_bytes(h.server_version)
+    w.write_u32_le(h.connection_id)
+    w.write_bytes(h.auth_plugin_data_part_1)
+    w.write_u8(0u8)
+    w.write_u16_le(h.capabilities.lower_u16())
+    w.write_u8(h.charset)
+    w.write_u16_le(h.status_flags.bits)
+    w.write_u16_le(h.capabilities.upper_u16())
+    let data_len_byte: u8 = if h.capabilities.contains(CLIENT_PLUGIN_AUTH) {
+        if h.auth_plugin_data_len > 0u8 {
+            h.auth_plugin_data_len
+        } else {
+            match h.auth_plugin_data_part_2 {
+                .Some(p2) => (8u64 + p2.len()).to_u8(),
+                .None => 8u8,
+            }
+        }
+    } else {
+        0u8
+    }
+    w.write_u8(data_len_byte)
+    w.write_zeros(6u64)
+    w.write_u32_le(h.capabilities.mariadb_ext_u32())
+    if h.capabilities.contains(CLIENT_SECURE_CONNECTION) {
+        if h.auth_plugin_data_part_2 is .Some(p2) {
+            w.write_bytes(p2)
+        } else {
+            w.write_zeros(13u64)
+        }
+    }
+    if h.capabilities.contains(CLIENT_PLUGIN_AUTH) {
+        if h.auth_plugin_name is .Some(name) {
+            w.write_nul_bytes(name)
+        } else {
+            w.write_u8(0u8)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HandshakeResponse41 (Client -> Server authentication response)
+// ---------------------------------------------------------------------------
+
+/// Key-value connection attribute sent in `HandshakeResponse41` when `CLIENT_CONNECT_ATTRS` is set.
+@derive(Eq, Show)
+pub struct ConnectAttr {
+    pub key: Vec<u8>
+    pub value: Vec<u8>
+}
+
+/// Client `Protocol::HandshakeResponse41` packet.
+@derive(Eq, Show)
+pub struct HandshakeResponse41 {
+    pub capabilities: CapabilityFlags
+    pub max_packet_size: u32
+    pub charset: u8
+    pub username: Vec<u8>
+    pub auth_response: Vec<u8>
+    pub database: Option<Vec<u8>>
+    pub auth_plugin_name: Option<Vec<u8>>
+    pub connect_attrs: Vec<ConnectAttr>
+    pub zstd_compression_level: Option<u8>
+}
+
+/// Decode a `HandshakeResponse41` packet payload.
+pub fn HandshakeResponse41.decode(payload: [u8]) -> HandshakeResponse41 fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let cap_low: u32 = r.read_u32_le()?
+    let max_packet_size: u32 = r.read_u32_le()?
+    let charset: u8 = r.read_u8()?
+    r.skip(19u64)?
+    let mariadb_ext: u32 = r.read_u32_le()?
+    let capabilities: CapabilityFlags = CapabilityFlags.from_bits(
+        cap_low.to_u64() | (mariadb_ext.to_u64() << 32u64),
+    )
+
+    let username: Vec<u8> = r.read_nul_span()?.to_vec(payload)
+
+    let auth_response: Vec<u8> = if capabilities.contains(CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) {
+        r.read_lenenc_span()?.to_vec(payload)
+    } else if capabilities.contains(CLIENT_SECURE_CONNECTION) {
+        r.read_u8_len_span()?.to_vec(payload)
+    } else {
+        r.read_nul_span()?.to_vec(payload)
+    }
+
+    let database: Option<Vec<u8>> = if capabilities.contains(CLIENT_CONNECT_WITH_DB) {
+        .Some(r.read_nul_span()?.to_vec(payload))
+    } else {
+        .None
+    }
+
+    let auth_plugin_name: Option<Vec<u8>> = if capabilities.contains(CLIENT_PLUGIN_AUTH) {
+        .Some(r.read_nul_or_eof_span().to_vec(payload))
+    } else {
+        .None
+    }
+
+    let connect_attrs: Vec<ConnectAttr> = []
+    if capabilities.contains(CLIENT_CONNECT_ATTRS) && !r.is_empty() {
+        let attrs_len: u64 = r.read_lenenc_int()?
+        let attrs_slice: [u8] = r.read_bytes_view(attrs_len)?
+        let ar: Reader = Reader.new(attrs_slice)
+        while !ar.is_empty() {
+            let k: Vec<u8> = ar.read_lenenc_span()?.to_vec(attrs_slice)
+            let v: Vec<u8> = ar.read_lenenc_span()?.to_vec(attrs_slice)
+            connect_attrs.push(ConnectAttr { key: move k, value: move v })
+        }
+    }
+
+    let zstd_compression_level: Option<u8> =
+        if capabilities.contains(CLIENT_ZSTD_COMPRESSION_ALGORITHM) && !r.is_empty() {
+            .Some(r.read_u8()?)
+        } else {
+            .None
+        }
+
+    r.expect_eof()?
+
+    HandshakeResponse41 {
+        capabilities,
+        max_packet_size,
+        charset,
+        username: move username,
+        auth_response: move auth_response,
+        database: move database,
+        auth_plugin_name: move auth_plugin_name,
+        connect_attrs: move connect_attrs,
+        zstd_compression_level,
+    }
+}
+
+/// Encode a `HandshakeResponse41` packet payload into `w`.
+pub fn HandshakeResponse41.encode(hr: HandshakeResponse41, mut w: Writer) fails { MysqlError } {
+    w.write_u32_le(hr.capabilities.to_u32())
+    w.write_u32_le(hr.max_packet_size)
+    w.write_u8(hr.charset)
+    w.write_zeros(19u64)
+    w.write_u32_le(hr.capabilities.mariadb_ext_u32())
+    w.write_nul_bytes(hr.username)
+
+    if hr.capabilities.contains(CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) {
+        w.write_lenenc_bytes(hr.auth_response)
+    } else if hr.capabilities.contains(CLIENT_SECURE_CONNECTION) {
+        w.write_u8_len_bytes(hr.auth_response)?
+    } else {
+        w.write_nul_bytes(hr.auth_response)
+    }
+
+    if hr.capabilities.contains(CLIENT_CONNECT_WITH_DB) {
+        if hr.database is .Some(db) {
+            w.write_nul_bytes(db)
+        } else {
+            w.write_u8(0u8)
+        }
+    }
+
+    if hr.capabilities.contains(CLIENT_PLUGIN_AUTH) {
+        if hr.auth_plugin_name is .Some(plugin) {
+            w.write_nul_bytes(plugin)
+        } else {
+            w.write_u8(0u8)
+        }
+    }
+
+    if hr.capabilities.contains(CLIENT_CONNECT_ATTRS) {
+        let total_len: u64 = 0u64
+        let i: u64 = 0u64
+        while i < hr.connect_attrs.len() {
+            total_len += lenenc_str_size(hr.connect_attrs[i].key.len())
+            total_len += lenenc_str_size(hr.connect_attrs[i].value.len())
+            i += 1u64
+        }
+        w.write_lenenc_int(total_len)
+        let j: u64 = 0u64
+        while j < hr.connect_attrs.len() {
+            w.write_lenenc_bytes(hr.connect_attrs[j].key)
+            w.write_lenenc_bytes(hr.connect_attrs[j].value)
+            j += 1u64
+        }
+    }
+
+    if hr.capabilities.contains(CLIENT_ZSTD_COMPRESSION_ALGORITHM) {
+        let lvl: u8 = hr.zstd_compression_level ?? 3u8
+        w.write_u8(lvl)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OK Packet (0x00 / 0xFE) + SessionStateChange
+// ---------------------------------------------------------------------------
+
+/// A tracked system variable `(name, value)` inside `SESSION_TRACK_SYSTEM_VARIABLES`.
+@derive(Eq, Show)
+pub struct SessionSysVar {
+    pub name: Vec<u8>
+    pub value: Vec<u8>
+}
+
+/// Decoded session state change entry from an `OK` packet when `CLIENT_SESSION_TRACK` is active.
+@derive(Eq, Show)
+pub enum SessionStateChange {
+    SystemVariables(Vec<SessionSysVar>)
+    Schema(Vec<u8>)
+    IsTracked(bool)
+    Gtids(Vec<u8>)
+    TransactionCharacteristics(Vec<u8>)
+    TransactionState(Vec<u8>)
+}
+
+/// Decode all session state change entries from the `session_state_changes` payload of an `OK` packet.
+pub fn decode_session_state_changes(raw: [u8]) -> Vec<SessionStateChange> fails { MysqlError } {
+    let r: Reader = Reader.new(raw)
+    let out: Vec<SessionStateChange> = []
+    while !r.is_empty() {
+        let kind: SessionStateType = SessionStateType.from_u8(r.read_u8()?)?
+        let entry_bytes: [u8] = r.read_lenenc_bytes_view()?
+        let er: Reader = Reader.new(entry_bytes)
+        match kind {
+            .SystemVariables => {
+                let vars: Vec<SessionSysVar> = []
+                while !er.is_empty() {
+                    let name: Vec<u8> = er.read_lenenc_span()?.to_vec(entry_bytes)
+                    let value: Vec<u8> = er.read_lenenc_span()?.to_vec(entry_bytes)
+                    vars.push(SessionSysVar { name: move name, value: move value })
+                }
+                out.push(.SystemVariables(move vars))
+            },
+            .Schema => {
+                let name: Vec<u8> = er.read_lenenc_span()?.to_vec(entry_bytes)
+                out.push(.Schema(move name))
+            },
+            .StateChange => {
+                let flag: [u8] = er.read_lenenc_bytes_view()?
+                let tracked: bool = flag.len() == 1u64 && flag[0u64] == 0x31u8 // '1'
+                out.push(.IsTracked(tracked))
+            },
+            .Gtids => {
+                let _enc_spec: u8 = er.read_u8()?
+                let gtids: Vec<u8> = er.read_lenenc_span()?.to_vec(entry_bytes)
+                out.push(.Gtids(move gtids))
+            },
+            .TransactionCharacteristics => {
+                let tc: Vec<u8> = er.read_lenenc_span()?.to_vec(entry_bytes)
+                out.push(.TransactionCharacteristics(move tc))
+            },
+            .TransactionState => {
+                let ts: Vec<u8> = er.read_lenenc_span()?.to_vec(entry_bytes)
+                out.push(.TransactionState(move ts))
+            },
+        }
+    }
+    out
+}
+
+/// Encode session state changes into the raw byte payload stored inside an `OK` packet.
+pub fn encode_session_state_changes(changes: [SessionStateChange], mut w: Writer) {
+    let tmp: Writer = Writer.new()
+    let i: u64 = 0u64
+    while i < changes.len() {
+        tmp.clear()
+        match changes[i] {
+            .SystemVariables(vars) => {
+                w.write_u8(SessionStateType.SystemVariables.to_u8())
+                let j: u64 = 0u64
+                while j < vars.len() {
+                    tmp.write_lenenc_bytes(vars[j].name)
+                    tmp.write_lenenc_bytes(vars[j].value)
+                    j += 1u64
+                }
+                w.write_lenenc_bytes(tmp.as_bytes())
+            },
+            .Schema(s) => {
+                w.write_u8(SessionStateType.Schema.to_u8())
+                tmp.write_lenenc_bytes(s)
+                w.write_lenenc_bytes(tmp.as_bytes())
+            },
+            .IsTracked(flag) => {
+                w.write_u8(SessionStateType.StateChange.to_u8())
+                tmp.write_u8(1u8)
+                tmp.write_u8(if flag { 0x31u8 } else { 0x30u8 })
+                w.write_lenenc_bytes(tmp.as_bytes())
+            },
+            .Gtids(g) => {
+                w.write_u8(SessionStateType.Gtids.to_u8())
+                tmp.write_u8(0u8)
+                tmp.write_lenenc_bytes(g)
+                w.write_lenenc_bytes(tmp.as_bytes())
+            },
+            .TransactionCharacteristics(tc) => {
+                w.write_u8(SessionStateType.TransactionCharacteristics.to_u8())
+                tmp.write_lenenc_bytes(tc)
+                w.write_lenenc_bytes(tmp.as_bytes())
+            },
+            .TransactionState(ts) => {
+                w.write_u8(SessionStateType.TransactionState.to_u8())
+                tmp.write_lenenc_bytes(ts)
+                w.write_lenenc_bytes(tmp.as_bytes())
+            },
+        }
+        i += 1u64
+    }
+}
+
+/// Zero-copy `@derive(Copy)` view of a MySQL `OK` packet (`0x00` or `0xFE` resultset terminator).
+@derive(Copy, Eq, Show)
+pub struct OkPacketView {
+    pub header: u8
+    pub affected_rows: u64
+    pub last_insert_id: u64
+    pub status_flags: StatusFlags
+    pub warnings: u16
+    pub info: Span
+    pub session_state_changes: Span
+}
+
+/// Owned representation of a MySQL `OK` packet.
+@derive(Eq, Show)
+pub struct OkPacket {
+    pub header: u8
+    pub affected_rows: u64
+    pub last_insert_id: u64
+    pub status_flags: StatusFlags
+    pub warnings: u16
+    pub info: Vec<u8>
+    pub session_state_changes: Vec<u8>
+}
+
+/// Decode a MySQL `OK` packet (`0x00` common OK, or `0xFE` resultset terminator when
+/// `CLIENT_DEPRECATE_EOF` is set) with zero heap allocations.
+pub fn decode_ok_packet_view(payload: [u8], caps: CapabilityFlags) -> OkPacketView fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let header: u8 = r.read_u8()?
+    let is_ok_header: bool = header == 0x00u8
+        || (header == 0xFEu8 && caps.contains(CLIENT_DEPRECATE_EOF) && payload.len() >= 7u64)
+    if !is_ok_header {
+        fail .InvalidPacketHeader { raw: header, expected: 0x00u8 }
+    }
+
+    let affected_rows: u64 = r.read_lenenc_int()?
+    let last_insert_id: u64 = r.read_lenenc_int()?
+
+    let status_flags: StatusFlags = if caps.contains(CLIENT_PROTOCOL_41) {
+        StatusFlags.from_bits(r.read_u16_le()?)
+    } else if caps.contains(CLIENT_TRANSACTIONS) {
+        StatusFlags.from_bits(r.read_u16_le()?)
+    } else {
+        StatusFlags.empty()
+    }
+
+    let warnings: u16 = if caps.contains(CLIENT_PROTOCOL_41) {
+        r.read_u16_le()?
+    } else {
+        0u16
+    }
+
+    let info: Span = Span.empty()
+    let session_state_changes: Span = Span.empty()
+    if caps.contains(CLIENT_SESSION_TRACK) {
+        if !r.is_empty() {
+            info = r.read_lenenc_span()?
+            if status_flags.contains(SERVER_SESSION_STATE_CHANGED) && !r.is_empty() {
+                session_state_changes = r.read_lenenc_span()?
+            }
+        }
+    } else if !r.is_empty() {
+        // MySQL 5.7+ `net_send_ok` encodes non-empty `info` as `string<lenenc>` when byte[0] > 0;
+        // fallback to `string<EOF>` if length-encoded span would exceed remaining bytes.
+        let save: Reader = r
+        let first: u8 = r.peek_u8()?
+        if first > 0u8 {
+            let parsed_lenenc: Option<Span> = try {
+                let sp: Span = r.read_lenenc_span()?
+                if r.is_empty() { .Some(sp) } else { .None }
+            } catch {
+                MysqlError.UnexpectedEof { .. }
+                | MysqlError.UnexpectedNull { .. }
+                | MysqlError.InvalidLenencPrefix { .. } => .None,
+                _ => ?,
+            }
+            if parsed_lenenc is .Some(sp) {
+                info = sp
+            } else {
+                r = save
+                info = r.read_rest_span()
+            }
+        } else {
+            info = r.read_rest_span()
+        }
+    }
+
+    OkPacketView {
+        header,
+        affected_rows,
+        last_insert_id,
+        status_flags,
+        warnings,
+        info,
+        session_state_changes,
+    }
+}
+
+/// Materialize an owned `OkPacket` from a zero-copy `OkPacketView`.
+pub fn OkPacketView.to_owned(v: OkPacketView, src: [u8]) -> OkPacket {
+    OkPacket {
+        header: v.header,
+        affected_rows: v.affected_rows,
+        last_insert_id: v.last_insert_id,
+        status_flags: v.status_flags,
+        warnings: v.warnings,
+        info: v.info.to_vec(src),
+        session_state_changes: v.session_state_changes.to_vec(src),
+    }
+}
+
+/// Decode an owned `OkPacket`.
+pub fn OkPacket.decode(payload: [u8], caps: CapabilityFlags) -> OkPacket fails { MysqlError } {
+    let v: OkPacketView = decode_ok_packet_view(payload, caps)?
+    v.to_owned(payload)
+}
+
+/// Encode an `OkPacket` into `w` according to negotiated `caps`.
+pub fn OkPacket.encode(ok: OkPacket, caps: CapabilityFlags, mut w: Writer) {
+    w.write_u8(ok.header)
+    w.write_lenenc_int(ok.affected_rows)
+    w.write_lenenc_int(ok.last_insert_id)
+    if caps.contains(CLIENT_PROTOCOL_41) {
+        w.write_u16_le(ok.status_flags.bits)
+        w.write_u16_le(ok.warnings)
+    } else if caps.contains(CLIENT_TRANSACTIONS) {
+        w.write_u16_le(ok.status_flags.bits)
+    }
+    if caps.contains(CLIENT_SESSION_TRACK) {
+        let has_state: bool = ok.status_flags.contains(SERVER_SESSION_STATE_CHANGED)
+            && !ok.session_state_changes.is_empty()
+        if !ok.info.is_empty() || has_state {
+            w.write_lenenc_bytes(ok.info)
+            if has_state {
+                w.write_lenenc_bytes(ok.session_state_changes)
+            }
+        }
+    } else if !ok.info.is_empty() {
+        w.write_lenenc_bytes(ok.info)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ERR Packet (0xFF)
+// ---------------------------------------------------------------------------
+
+/// 5-byte SQLSTATE code from a Protocol 4.1 `ERR_Packet` (e.g. `b"42S02"`, `b"HY000"`).
+@derive(Copy, Eq, Show)
+pub struct SqlState {
+    pub b0: u8
+    pub b1: u8
+    pub b2: u8
+    pub b3: u8
+    pub b4: u8
+}
+
+/// Construct a `SqlState` from a 5-byte array.
+@inline(always)
+pub fn SqlState.from_bytes(bytes: [u8; 5]) -> SqlState {
+    SqlState {
+        b0: bytes[0u64],
+        b1: bytes[1u64],
+        b2: bytes[2u64],
+        b3: bytes[3u64],
+        b4: bytes[4u64],
+    }
+}
+
+/// Convert `SqlState` into its 5-byte wire array.
+@inline(always)
+pub fn SqlState.to_bytes(s: SqlState) -> [u8; 5] {
+    [s.b0, s.b1, s.b2, s.b3, s.b4]
+}
+
+/// Zero-copy `@derive(Copy)` view of a MySQL `ERR_Packet` (`0xFF`).
+@derive(Copy, Eq, Show)
+pub struct ErrPacketView {
+    pub error_code: u16
+    pub sql_state: Option<SqlState>
+    pub error_message: Span
+}
+
+/// Owned representation of a MySQL `ERR_Packet` (`0xFF`).
+@derive(Eq, Show)
+pub struct ErrPacket {
+    pub error_code: u16
+    pub sql_state: Option<SqlState>
+    pub error_message: Vec<u8>
+}
+
+/// Decode a MySQL `ERR_Packet` with zero heap allocations.
+pub fn decode_err_packet_view(payload: [u8], caps: CapabilityFlags) -> ErrPacketView fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let hdr: u8 = r.read_u8()?
+    if hdr != 0xFFu8 {
+        fail .InvalidPacketHeader { raw: hdr, expected: 0xFFu8 }
+    }
+    let error_code: u16 = r.read_u16_le()?
+    let sql_state: Option<SqlState> = if caps.contains(CLIENT_PROTOCOL_41) {
+        let marker: u8 = r.read_u8()?
+        if marker != 0x23u8 { // '#'
+            fail .InvalidSqlStateMarker { got: marker }
+        }
+        .Some(SqlState.from_bytes(r.read_u8x5()?))
+    } else {
+        .None
+    }
+    let error_message: Span = r.read_rest_span()
+    ErrPacketView { error_code, sql_state, error_message }
+}
+
+/// Materialize an owned `ErrPacket` from an `ErrPacketView`.
+pub fn ErrPacketView.to_owned(v: ErrPacketView, src: [u8]) -> ErrPacket {
+    ErrPacket {
+        error_code: v.error_code,
+        sql_state: v.sql_state,
+        error_message: v.error_message.to_vec(src),
+    }
+}
+
+/// Decode an owned `ErrPacket`.
+pub fn ErrPacket.decode(payload: [u8], caps: CapabilityFlags) -> ErrPacket fails { MysqlError } {
+    let v: ErrPacketView = decode_err_packet_view(payload, caps)?
+    v.to_owned(payload)
+}
+
+/// Encode an `ErrPacket` into `w`.
+pub fn ErrPacket.encode(err: ErrPacket, caps: CapabilityFlags, mut w: Writer) {
+    w.write_u8(0xFFu8)
+    w.write_u16_le(err.error_code)
+    if caps.contains(CLIENT_PROTOCOL_41) {
+        w.write_u8(0x23u8) // '#'
+        match err.sql_state {
+            .Some(st) => w.write_bytes(st.to_bytes()),
+            .None => w.write_bytes([0x48u8, 0x59u8, 0x30u8, 0x30u8, 0x30u8]), // "HY000"
+        }
+    }
+    w.write_bytes(err.error_message)
+}
+
+// ---------------------------------------------------------------------------
+// EOF Packet (0xFE)
+// ---------------------------------------------------------------------------
+
+/// MySQL `EOF_Packet` (`0xFE`, warnings u16 LE followed by status_flags u16 LE in Protocol 4.1).
+@derive(Copy, Eq, Show)
+pub struct EofPacket {
+    pub warnings: u16
+    pub status_flags: StatusFlags
+}
+
+/// Decode an `EofPacket` (`0xFE`, zero heap allocations).
+pub fn decode_eof_packet(payload: [u8], caps: CapabilityFlags) -> EofPacket fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let hdr: u8 = r.read_u8()?
+    if hdr != 0xFEu8 {
+        fail .InvalidPacketHeader { raw: hdr, expected: 0xFEu8 }
+    }
+    if caps.contains(CLIENT_PROTOCOL_41) {
+        let warnings: u16 = r.read_u16_le()?
+        let status_flags: StatusFlags = StatusFlags.from_bits(r.read_u16_le()?)
+        r.expect_eof()?
+        EofPacket { warnings, status_flags }
+    } else {
+        r.expect_eof()?
+        EofPacket { warnings: 0u16, status_flags: StatusFlags.empty() }
+    }
+}
+
+/// Encode an `EofPacket` into `w`.
+pub fn encode_eof_packet(eof: EofPacket, caps: CapabilityFlags, mut w: Writer) {
+    w.write_u8(0xFEu8)
+    if caps.contains(CLIENT_PROTOCOL_41) {
+        w.write_u16_le(eof.warnings)
+        w.write_u16_le(eof.status_flags.bits)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Simple Client Command Packets & Auth Packets
+// ---------------------------------------------------------------------------
+
+/// `COM_QUERY` (`0x03` + SQL bytes).
+@derive(Eq, Show)
+pub struct ComQuery {
+    pub sql: Vec<u8>
+}
+
+pub fn ComQuery.decode(payload: [u8]) -> ComQuery fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let cmd: u8 = r.read_u8()?
+    if cmd != Command.ComQuery.to_u8() {
+        fail .InvalidPacketHeader { raw: cmd, expected: Command.ComQuery.to_u8() }
+    }
+    ComQuery { sql: r.read_rest_span().to_vec(payload) }
+}
+
+pub fn ComQuery.encode(q: ComQuery, mut w: Writer) {
+    w.write_u8(Command.ComQuery.to_u8())
+    w.write_bytes(q.sql)
+}
+
+/// `COM_INIT_DB` (`0x02` + schema name bytes).
+@derive(Eq, Show)
+pub struct ComInitDb {
+    pub schema: Vec<u8>
+}
+
+pub fn ComInitDb.decode(payload: [u8]) -> ComInitDb fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let cmd: u8 = r.read_u8()?
+    if cmd != Command.ComInitDb.to_u8() {
+        fail .InvalidPacketHeader { raw: cmd, expected: Command.ComInitDb.to_u8() }
+    }
+    ComInitDb { schema: r.read_rest_span().to_vec(payload) }
+}
+
+pub fn ComInitDb.encode(c: ComInitDb, mut w: Writer) {
+    w.write_u8(Command.ComInitDb.to_u8())
+    w.write_bytes(c.schema)
+}
+
+/// `COM_PING` (`0x0E`).
+@derive(Copy, Eq, Show)
+pub struct ComPing {}
+
+pub fn ComPing.decode(payload: [u8]) -> ComPing fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let cmd: u8 = r.read_u8()?
+    if cmd != Command.ComPing.to_u8() {
+        fail .InvalidPacketHeader { raw: cmd, expected: Command.ComPing.to_u8() }
+    }
+    r.expect_eof()?
+    ComPing {}
+}
+
+pub fn ComPing.encode(mut w: Writer) {
+    w.write_u8(Command.ComPing.to_u8())
+}
+
+/// `COM_QUIT` (`0x01`).
+@derive(Copy, Eq, Show)
+pub struct ComQuit {}
+
+pub fn ComQuit.decode(payload: [u8]) -> ComQuit fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let cmd: u8 = r.read_u8()?
+    if cmd != Command.ComQuit.to_u8() {
+        fail .InvalidPacketHeader { raw: cmd, expected: Command.ComQuit.to_u8() }
+    }
+    r.expect_eof()?
+    ComQuit {}
+}
+
+pub fn ComQuit.encode(mut w: Writer) {
+    w.write_u8(Command.ComQuit.to_u8())
+}
+
+/// `COM_STMT_PREPARE` (`0x16` + SQL bytes).
+@derive(Eq, Show)
+pub struct ComStmtPrepare {
+    pub sql: Vec<u8>
+}
+
+pub fn ComStmtPrepare.decode(payload: [u8]) -> ComStmtPrepare fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let cmd: u8 = r.read_u8()?
+    if cmd != Command.ComStmtPrepare.to_u8() {
+        fail .InvalidPacketHeader { raw: cmd, expected: Command.ComStmtPrepare.to_u8() }
+    }
+    ComStmtPrepare { sql: r.read_rest_span().to_vec(payload) }
+}
+
+pub fn ComStmtPrepare.encode(p: ComStmtPrepare, mut w: Writer) {
+    w.write_u8(Command.ComStmtPrepare.to_u8())
+    w.write_bytes(p.sql)
+}
+
+/// `COM_STMT_PREPARE_OK` (12-byte server response: `0x00`, stmt_id, num_cols, num_params, 0x00, warnings).
+@derive(Copy, Eq, Show)
+pub struct ComStmtPrepareOk {
+    pub statement_id: u32
+    pub num_columns: u16
+    pub num_params: u16
+    pub warning_count: u16
+}
+
+pub fn ComStmtPrepareOk.decode(payload: [u8]) -> ComStmtPrepareOk fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let status: u8 = r.read_u8()?
+    if status != 0x00u8 {
+        fail .InvalidPacketHeader { raw: status, expected: 0x00u8 }
+    }
+    let statement_id: u32 = r.read_u32_le()?
+    let num_columns: u16 = r.read_u16_le()?
+    let num_params: u16 = r.read_u16_le()?
+    r.skip(1u64)? // reserved 0x00
+    let warning_count: u16 = r.read_u16_le()?
+    r.expect_eof()?
+    ComStmtPrepareOk { statement_id, num_columns, num_params, warning_count }
+}
+
+pub fn ComStmtPrepareOk.encode(ok: ComStmtPrepareOk, mut w: Writer) {
+    w.write_u8(0x00u8)
+    w.write_u32_le(ok.statement_id)
+    w.write_u16_le(ok.num_columns)
+    w.write_u16_le(ok.num_params)
+    w.write_u8(0x00u8)
+    w.write_u16_le(ok.warning_count)
+}
+
+/// `COM_STMT_CLOSE` (`0x19` + `statement_id: u32 LE`).
+@derive(Copy, Eq, Show)
+pub struct ComStmtClose {
+    pub statement_id: u32
+}
+
+pub fn ComStmtClose.decode(payload: [u8]) -> ComStmtClose fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let cmd: u8 = r.read_u8()?
+    if cmd != Command.ComStmtClose.to_u8() {
+        fail .InvalidPacketHeader { raw: cmd, expected: Command.ComStmtClose.to_u8() }
+    }
+    let statement_id: u32 = r.read_u32_le()?
+    r.expect_eof()?
+    ComStmtClose { statement_id }
+}
+
+pub fn ComStmtClose.encode(c: ComStmtClose, mut w: Writer) {
+    w.write_u8(Command.ComStmtClose.to_u8())
+    w.write_u32_le(c.statement_id)
+}
+
+/// `AuthSwitchRequest` (`0xFE` + NUL-terminated plugin_name + EOF plugin_data).
+@derive(Eq, Show)
+pub struct AuthSwitchRequest {
+    pub plugin_name: Vec<u8>
+    pub plugin_data: Vec<u8>
+}
+
+pub fn AuthSwitchRequest.decode(payload: [u8]) -> AuthSwitchRequest fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let hdr: u8 = r.read_u8()?
+    if hdr != 0xFEu8 {
+        fail .InvalidPacketHeader { raw: hdr, expected: 0xFEu8 }
+    }
+    let plugin_name: Vec<u8> = r.read_nul_span()?.to_vec(payload)
+    let plugin_data: Vec<u8> = r.read_rest_span().to_vec(payload)
+    AuthSwitchRequest { plugin_name: move plugin_name, plugin_data: move plugin_data }
+}
+
+pub fn AuthSwitchRequest.encode(req: AuthSwitchRequest, mut w: Writer) {
+    w.write_u8(0xFEu8)
+    w.write_nul_bytes(req.plugin_name)
+    w.write_bytes(req.plugin_data)
+}
+
+/// `AuthSwitchResponse` (raw EOF authentication payload sent by client).
+@derive(Eq, Show)
+pub struct AuthSwitchResponse {
+    pub data: Vec<u8>
+}
+
+pub fn AuthSwitchResponse.decode(payload: [u8]) -> AuthSwitchResponse {
+    let r: Reader = Reader.new(payload)
+    AuthSwitchResponse { data: r.read_rest_span().to_vec(payload) }
+}
+
+pub fn AuthSwitchResponse.encode(resp: AuthSwitchResponse, mut w: Writer) {
+    w.write_bytes(resp.data)
+}
+
+/// `AuthMoreData` (`0x01` + extra auth data sent by server, e.g. `caching_sha2_password`).
+@derive(Eq, Show)
+pub struct AuthMoreData {
+    pub data: Vec<u8>
+}
+
+pub fn AuthMoreData.decode(payload: [u8]) -> AuthMoreData fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let hdr: u8 = r.read_u8()?
+    if hdr != 0x01u8 {
+        fail .InvalidPacketHeader { raw: hdr, expected: 0x01u8 }
+    }
+    AuthMoreData { data: r.read_rest_span().to_vec(payload) }
+}
+
+pub fn AuthMoreData.encode(m: AuthMoreData, mut w: Writer) {
+    w.write_u8(0x01u8)
+    w.write_bytes(m.data)
+}
+
+// ---------------------------------------------------------------------------
+// COM_STMT_EXECUTE (0x17: header + NULL-bitmap offset 0 + param types + binary values)
+// ---------------------------------------------------------------------------
+
+/// Parameter wire type pair `(column_type, is_unsigned)` transmitted in `COM_STMT_EXECUTE`.
+@derive(Copy, Eq, Show)
+pub struct ParamTypeDef {
+    pub column_type: ColumnType
+    pub is_unsigned: bool
+}
+
+@inline(always)
+pub fn ParamTypeDef.new(column_type: ColumnType, is_unsigned: bool) -> ParamTypeDef {
+    ParamTypeDef { column_type, is_unsigned }
+}
+
+/// `COM_STMT_EXECUTE` packet (`0x17`).
+@derive(Eq, Show)
+pub struct ComStmtExecute {
+    pub statement_id: u32
+    pub flags: CursorType
+    pub iteration_count: u32
+    pub new_params_bound: bool
+    pub param_types: Vec<ParamTypeDef>
+    pub params: Vec<Value>
+}
+
+/// Encode a `COM_STMT_EXECUTE` packet into `w`.
+///
+/// When `params` is non-empty, writes the client NULL-bitmap (bit offset `0`),
+/// `new_params_bound_flag` (`1` or `0`), optional `(type, unsigned_flag)` pairs
+/// when `new_params_bound` is `true`, and each non-NULL parameter in binary wire format.
+pub fn ComStmtExecute.encode(cmd: ComStmtExecute, mut w: Writer) fails { MysqlError } {
+    let n: u64 = cmd.params.len()
+    if n > 0u64 && cmd.param_types.len() != n {
+        fail .ColumnCountMismatch { expected: n, got: cmd.param_types.len() }
+    }
+    w.write_u8(Command.ComStmtExecute.to_u8())
+    w.write_u32_le(cmd.statement_id)
+    w.write_u8(cmd.flags.bits)
+    w.write_u32_le(cmd.iteration_count)
+
+    if n == 0u64 {
+        return
+    }
+
+    let bm_len: u64 = null_bitmap_len(n, CLIENT_NULL_BITMAP_OFFSET)
+    let bm: Vec<u8> = Vec.filled<u8>(bm_len, 0u8)
+    let i: u64 = 0u64
+    while i < n {
+        if cmd.params[i] is .Null {
+            null_bitmap_set_null(mut bm, i, CLIENT_NULL_BITMAP_OFFSET)
+        }
+        i += 1u64
+    }
+    w.write_bytes(bm)
+    w.write_u8(if cmd.new_params_bound { 1u8 } else { 0u8 })
+
+    if cmd.new_params_bound {
+        let j: u64 = 0u64
+        while j < n {
+            let pt: ParamTypeDef = cmd.param_types[j]
+            w.write_u8(pt.column_type.to_u8())
+            w.write_u8(if pt.is_unsigned { 0x80u8 } else { 0x00u8 })
+            j += 1u64
+        }
+    }
+
+    let k: u64 = 0u64
+    while k < n {
+        if !(cmd.params[k] is .Null) {
+            let pt: ParamTypeDef = cmd.param_types[k]
+            encode_binary_value(mut w, cmd.params[k], pt.column_type, pt.is_unsigned)?
+        }
+        k += 1u64
+    }
+}
+
+/// Decode a `COM_STMT_EXECUTE` packet given `num_params` (from `COM_STMT_PREPARE_OK`)
+/// and `cached_types` (used when `new_params_bound_flag == 0`).
+pub fn ComStmtExecute.decode(
+    payload: [u8],
+    num_params: u64,
+    cached_types: [ParamTypeDef],
+) -> ComStmtExecute fails { MysqlError } {
+    let r: Reader = Reader.new(payload)
+    let cmd: u8 = r.read_u8()?
+    if cmd != Command.ComStmtExecute.to_u8() {
+        fail .InvalidPacketHeader { raw: cmd, expected: Command.ComStmtExecute.to_u8() }
+    }
+    let statement_id: u32 = r.read_u32_le()?
+    let flags: CursorType = CursorType.from_bits(r.read_u8()?)
+    let iteration_count: u32 = r.read_u32_le()?
+
+    if num_params == 0u64 {
+        r.expect_eof()?
+        return ComStmtExecute {
+            statement_id,
+            flags,
+            iteration_count,
+            new_params_bound: false,
+            param_types: [],
+            params: [],
+        }
+    }
+
+    let bm_len: u64 = null_bitmap_len(num_params, CLIENT_NULL_BITMAP_OFFSET)
+    let bm: [u8] = r.read_bytes_view(bm_len)?
+    let bound_byte: u8 = r.read_u8()?
+    if bound_byte != 0u8 && bound_byte != 1u8 {
+        fail .InvalidBool { raw: bound_byte }
+    }
+    let new_params_bound: bool = bound_byte == 1u8
+
+    let param_types: Vec<ParamTypeDef> = Vec.with_capacity<ParamTypeDef>(num_params)
+    if new_params_bound {
+        let i: u64 = 0u64
+        while i < num_params {
+            let ct: ColumnType = ColumnType.from_u8(r.read_u8()?)?
+            let pf: u8 = r.read_u8()?
+            param_types.push(ParamTypeDef {
+                column_type: ct,
+                is_unsigned: (pf & 0x80u8) != 0u8,
+            })
+            i += 1u64
+        }
+    } else {
+        if cached_types.len() != num_params {
+            fail .ColumnCountMismatch { expected: num_params, got: cached_types.len() }
+        }
+        let i: u64 = 0u64
+        while i < num_params {
+            param_types.push(cached_types[i])
+            i += 1u64
+        }
+    }
+
+    let params: Vec<Value> = Vec.with_capacity<Value>(num_params)
+    let j: u64 = 0u64
+    while j < num_params {
+        if null_bitmap_is_null(bm, j, CLIENT_NULL_BITMAP_OFFSET) {
+            params.push(.Null)
+        } else {
+            let pt: ParamTypeDef = param_types[j]
+            let cflags: ColumnFlags = if pt.is_unsigned {
+                ColumnFlags.from_bits(UNSIGNED_FLAG)
+            } else {
+                ColumnFlags.empty()
+            }
+            let vref: BinaryValueRef = decode_binary_value_ref(mut r, pt.column_type, cflags)?
+            params.push(vref.to_owned(payload))
+        }
+        j += 1u64
+    }
+
+    r.expect_eof()?
+
+    ComStmtExecute {
+        statement_id,
+        flags,
+        iteration_count,
+        new_params_bound,
+        param_types: move param_types,
+        params: move params,
+    }
+}

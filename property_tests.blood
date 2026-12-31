@@ -1,0 +1,323 @@
+/// Property-based round-trip tests and zero-trap fuzzing of truncated/corrupted
+/// byte streams using `std.Tape` across all MySQL wire codecs.
+namespace mysql_wire
+
+priv fn prop_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn draw_u64(mut t: std.Tape) -> u64 {
+    let mode: u64 = t.pick(5u64)
+    if mode == 0u64 {
+        t.pick(256u64)
+    } else if mode == 1u64 {
+        t.pick(65_536u64)
+    } else if mode == 2u64 {
+        t.pick(16_777_216u64)
+    } else if mode == 3u64 {
+        t.pick(0x1_0000_0000u64)
+    } else {
+        let hi: u64 = t.pick(0x1_0000_0000u64)
+        let lo: u64 = t.pick(0x1_0000_0000u64)
+        (hi << 32u64) | lo
+    }
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_non_nul_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push((1u64 + t.pick(255u64)).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_lenenc_int_and_multipacket_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: Writer = Writer.with_capacity(256u64)
+    for _ in 0u64..32u64 {
+        let v: u64 = draw_u64(mut t)
+        w.clear()
+        w.write_lenenc_int(v)
+        assert w.len() == lenenc_int_size(v)
+        let r: Reader = Reader.new(w.as_bytes())
+        assert r.read_lenenc_int()? == v
+        assert r.is_empty()
+    }
+
+    for _ in 0u64..16u64 {
+        let payload: Vec<u8> = draw_bytes(mut t, 48u64)
+        let chunk_limit: u32 = (1u64 + t.pick(16u64)).to_u32()
+        let start_seq: u8 = t.pick(256u64).to_u8()
+        w.clear()
+        let _ = write_packet_with_chunk_limit(mut w, payload, start_seq, chunk_limit)?
+        let r: Reader = Reader.new(w.as_bytes())
+        let got: ReassembledPacket = read_logical_packet_with_limits(mut r, chunk_limit, 1024u64)?
+        assert got.first_seq_id == start_seq
+        assert prop_bytes_eq(got.payload, payload)
+        assert r.is_empty()
+    }
+}
+
+test "prop_binary_and_text_row_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: Writer = Writer.with_capacity(512u64)
+    for _ in 0u64..16u64 {
+        let ncols: u64 = 1u64 + t.pick(14u64)
+        let cols: Vec<ColumnMetaLite> = Vec.with_capacity<ColumnMetaLite>(ncols)
+        let vals: Vec<Value> = Vec.with_capacity<Value>(ncols)
+        let tcells: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(ncols)
+        let i: u64 = 0u64
+        while i < ncols {
+            let is_null: bool = t.pick(4u64) == 0u64
+            let kind: u64 = t.pick(10u64)
+            if kind == 0u64 {
+                cols.push(ColumnMetaLite.new(.Tiny, ColumnFlags.empty()))
+                vals.push(if is_null { .Null } else { .Int(t.pick(256u64).to_i8().to_i64()) })
+            } else if kind == 1u64 {
+                cols.push(ColumnMetaLite.new(.Tiny, ColumnFlags.from_bits(UNSIGNED_FLAG)))
+                vals.push(if is_null { .Null } else { .UInt(t.pick(256u64)) })
+            } else if kind == 2u64 {
+                cols.push(ColumnMetaLite.new(.Short, ColumnFlags.empty()))
+                vals.push(if is_null { .Null } else { .Int(t.pick(65_536u64).to_i16().to_i64()) })
+            } else if kind == 3u64 {
+                cols.push(ColumnMetaLite.new(.Long, ColumnFlags.from_bits(UNSIGNED_FLAG)))
+                vals.push(if is_null { .Null } else { .UInt(t.pick(0x1_0000_0000u64)) })
+            } else if kind == 4u64 {
+                cols.push(ColumnMetaLite.new(.LongLong, ColumnFlags.empty()))
+                vals.push(if is_null { .Null } else { .Int(draw_u64(mut t).to_i64()) })
+            } else if kind == 5u64 {
+                cols.push(ColumnMetaLite.new(.LongLong, ColumnFlags.from_bits(UNSIGNED_FLAG)))
+                vals.push(if is_null { .Null } else { .UInt(draw_u64(mut t)) })
+            } else if kind == 6u64 {
+                cols.push(ColumnMetaLite.new(.Double, ColumnFlags.empty()))
+                let n: i64 = t.pick(1024u64).to_i64() - 512i64
+                vals.push(if is_null { .Null } else { .Double(n.to_f64() * 0.25) })
+            } else if kind == 7u64 {
+                cols.push(ColumnMetaLite.new(.Datetime, ColumnFlags.empty()))
+                let dt: MysqlDateTime = MysqlDateTime.new(
+                    (2000u64 + t.pick(30u64)).to_u16(),
+                    (1u64 + t.pick(12u64)).to_u8(),
+                    (1u64 + t.pick(28u64)).to_u8(),
+                    t.pick(24u64).to_u8(),
+                    t.pick(60u64).to_u8(),
+                    t.pick(60u64).to_u8(),
+                    if t.pick(2u64) == 0u64 { 0u32 } else { t.pick(1_000_000u64).to_u32() },
+                )
+                vals.push(if is_null { .Null } else { .Date(dt) })
+            } else if kind == 8u64 {
+                cols.push(ColumnMetaLite.new(.Time, ColumnFlags.empty()))
+                let tm: MysqlTime = MysqlTime.new(
+                    t.pick(2u64) == 1u64,
+                    t.pick(30u64).to_u32(),
+                    t.pick(24u64).to_u8(),
+                    t.pick(60u64).to_u8(),
+                    t.pick(60u64).to_u8(),
+                    if t.pick(2u64) == 0u64 { 0u32 } else { t.pick(1_000_000u64).to_u32() },
+                )
+                // Canonical zero TIME loses negative sign on wire (len 0)
+                let canon_tm: MysqlTime = if tm.wire_payload_len() == 0u8 { MysqlTime.zero() } else { tm }
+                vals.push(if is_null { .Null } else { .Time(canon_tm) })
+            } else {
+                cols.push(ColumnMetaLite.new(.Varchar, ColumnFlags.empty()))
+                vals.push(if is_null { .Null } else { .Bytes(draw_bytes(mut t, 24u64)) })
+            }
+
+            if t.pick(3u64) == 0u64 {
+                tcells.push(.None)
+            } else {
+                tcells.push(.Some(draw_bytes(mut t, 18u64)))
+            }
+            i += 1u64
+        }
+
+        w.clear()
+        encode_binary_row(mut w, cols, vals)?
+        let dec_bin: Vec<Value> = decode_binary_row(w.as_bytes(), cols)?
+        assert dec_bin == vals
+
+        w.clear()
+        encode_text_row(mut w, tcells)
+        let dec_txt: Vec<Option<Vec<u8>>> = decode_text_row(w.as_bytes(), ncols)?
+        assert dec_txt == tcells
+    }
+}
+
+test "prop_handshake_and_column41_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: Writer = Writer.with_capacity(256u64)
+    for _ in 0u64..12u64 {
+        let caps: CapabilityFlags = CapabilityFlags.from_bits(
+            CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH,
+        )
+        let p2: Vec<u8> = Vec.with_capacity<u8>(13u64)
+        let k: u64 = 0u64
+        while k < 12u64 {
+            p2.push((1u64 + t.pick(255u64)).to_u8())
+            k += 1u64
+        }
+        p2.push(0u8)
+
+        let hs: HandshakePacket = HandshakePacket {
+            protocol_version: PROTOCOL_VERSION_V10,
+            server_version: draw_non_nul_bytes(mut t, 16u64),
+            connection_id: t.pick(0x1_0000_0000u64).to_u32(),
+            auth_plugin_data_part_1: [
+                t.pick(256u64).to_u8(), t.pick(256u64).to_u8(),
+                t.pick(256u64).to_u8(), t.pick(256u64).to_u8(),
+                t.pick(256u64).to_u8(), t.pick(256u64).to_u8(),
+                t.pick(256u64).to_u8(), t.pick(256u64).to_u8(),
+            ],
+            capabilities: caps,
+            charset: t.pick(256u64).to_u8(),
+            status_flags: StatusFlags.from_bits(t.pick(65_536u64).to_u16()),
+            auth_plugin_data_len: 21u8,
+            auth_plugin_data_part_2: .Some(move p2),
+            auth_plugin_name: .Some(draw_non_nul_bytes(mut t, 20u64)),
+        }
+        w.clear()
+        hs.encode(mut w)
+        let dec_hs: HandshakePacket = HandshakePacket.decode(w.as_bytes())?
+        assert dec_hs == hs
+
+        let col: ColumnDefinition41 = ColumnDefinition41 {
+            catalog: draw_bytes(mut t, 6u64),
+            schema: draw_bytes(mut t, 12u64),
+            table: draw_bytes(mut t, 12u64),
+            org_table: draw_bytes(mut t, 12u64),
+            name: draw_bytes(mut t, 12u64),
+            org_name: draw_bytes(mut t, 12u64),
+            charset: t.pick(256u64).to_u16(),
+            column_length: t.pick(0x1_0000_0000u64).to_u32(),
+            column_type: .Varchar,
+            flags: ColumnFlags.from_bits(t.pick(65_536u64).to_u16()),
+            decimals: t.pick(32u64).to_u8(),
+            default_values: .None,
+        }
+        w.clear()
+        col.encode(mut w)
+        let dec_col: ColumnDefinition41 = ColumnDefinition41.decode(w.as_bytes())?
+        assert dec_col == col
+    }
+}
+
+priv fn fuzz_try_all_decoders(data: [u8]) -> u64 {
+    let caps: CapabilityFlags = CapabilityFlags.from_bits(
+        CLIENT_PROTOCOL_41
+            | CLIENT_SECURE_CONNECTION
+            | CLIENT_PLUGIN_AUTH
+            | CLIENT_SESSION_TRACK
+            | CLIENT_DEPRECATE_EOF,
+    )
+    let checks: u64 = 0u64
+    let r1: Reader = Reader.new(data)
+    let res1: Result<PacketSlice, MysqlError> = try read_packet_slice(mut r1)
+    if res1.is_ok() || res1.is_err() { checks += 1u64 }
+
+    let r2: Reader = Reader.new(data)
+    let res2: Result<ReassembledPacket, MysqlError> = try read_logical_packet_with_limits(mut r2, 16u32, 256u64)
+    if res2.is_ok() || res2.is_err() { checks += 1u64 }
+
+    let res3: Result<HandshakeView, MysqlError> = try decode_handshake_view(data)
+    if res3.is_ok() || res3.is_err() { checks += 1u64 }
+
+    let res4: Result<HandshakeResponse41, MysqlError> = try HandshakeResponse41.decode(data)
+    if res4.is_ok() || res4.is_err() { checks += 1u64 }
+
+    let res5: Result<OkPacketView, MysqlError> = try decode_ok_packet_view(data, caps)
+    if res5.is_ok() || res5.is_err() { checks += 1u64 }
+
+    let res6: Result<ErrPacketView, MysqlError> = try decode_err_packet_view(data, caps)
+    if res6.is_ok() || res6.is_err() { checks += 1u64 }
+
+    let res7: Result<EofPacket, MysqlError> = try decode_eof_packet(data, caps)
+    if res7.is_ok() || res7.is_err() { checks += 1u64 }
+
+    let res8: Result<ColumnDefinition41View, MysqlError> = try decode_column_definition_41_view_with_defaults(data)
+    if res8.is_ok() || res8.is_err() { checks += 1u64 }
+
+    let res9: Result<ComStmtPrepareOk, MysqlError> = try ComStmtPrepareOk.decode(data)
+    if res9.is_ok() || res9.is_err() { checks += 1u64 }
+
+    let res10: Result<ComStmtExecute, MysqlError> = try ComStmtExecute.decode(data, 4u64, [])
+    if res10.is_ok() || res10.is_err() { checks += 1u64 }
+
+    let res11: Result<Vec<SessionStateChange>, MysqlError> = try decode_session_state_changes(data)
+    if res11.is_ok() || res11.is_err() { checks += 1u64 }
+
+    let res12: Result<Vec<Option<Vec<u8>>>, MysqlError> = try decode_text_row(data, 4u64)
+    if res12.is_ok() || res12.is_err() { checks += 1u64 }
+
+    let cols4: [ColumnMetaLite; 4] = [
+        ColumnMetaLite.new(.LongLong, ColumnFlags.empty()),
+        ColumnMetaLite.new(.Varchar, ColumnFlags.empty()),
+        ColumnMetaLite.new(.Datetime, ColumnFlags.empty()),
+        ColumnMetaLite.new(.Time, ColumnFlags.empty()),
+    ]
+    let res13: Result<Vec<Value>, MysqlError> = try decode_binary_row(data, cols4)
+    if res13.is_ok() || res13.is_err() { checks += 1u64 }
+
+    checks
+}
+
+test "fuzz_arbitrary_and_truncated_bytes_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let total_checks: u64 = 0u64
+    // Empty and single-byte boundary payloads
+    total_checks += fuzz_try_all_decoders([])
+    total_checks += fuzz_try_all_decoders([0x00u8])
+    total_checks += fuzz_try_all_decoders([0xFBu8])
+    total_checks += fuzz_try_all_decoders([0xFEu8])
+    total_checks += fuzz_try_all_decoders([0xFFu8])
+
+    // Random hostile payloads (0..64 bytes)
+    for _ in 0u64..40u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 64u64)
+        total_checks += fuzz_try_all_decoders(raw)
+    }
+
+    // Systematic prefix truncation of a valid Handshake
+    let hs: HandshakePacket = HandshakePacket {
+        protocol_version: 10u8,
+        server_version: std.bytes.of_str("8.4.3"),
+        connection_id: 9u32,
+        auth_plugin_data_part_1: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8],
+        capabilities: CapabilityFlags.from_bits(
+            CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH,
+        ),
+        charset: 45u8,
+        status_flags: StatusFlags.from_bits(SERVER_STATUS_AUTOCOMMIT),
+        auth_plugin_data_len: 21u8,
+        auth_plugin_data_part_2: .Some([9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 0u8]),
+        auth_plugin_name: .Some(std.bytes.of_str("caching_sha2_password")),
+    }
+    let w: Writer = Writer.new()
+    hs.encode(mut w)
+    let full: [u8] = w.as_bytes()
+    let cut: u64 = 0u64
+    while cut < full.len() {
+        let prefix: [u8] = full[0u64..cut]
+        total_checks += fuzz_try_all_decoders(prefix)
+        cut += 1u64
+    }
+    assert total_checks >= 500u64
+}

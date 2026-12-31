@@ -1,0 +1,773 @@
+/// Core constants, bitmasks (`CapabilityFlags`, `StatusFlags`, `ColumnFlags`),
+/// enums (`ColumnType`, `Command`, `CursorType`, `SessionStateType`), temporal
+/// value types (`MysqlDateTime`, `MysqlTime`), and zero-copy `Span` for MySQL v10.
+namespace mysql_wire
+
+/// Maximum payload length of a single MySQL packet chunk (`2^24 - 1` = 16,777,215 bytes).
+pub const MAX_PAYLOAD_LEN: u32 = 0x00FF_FFFFu32
+
+/// Default maximum allowed logical packet size (4 MiB).
+pub const DEFAULT_MAX_ALLOWED_PACKET: u64 = 4_194_304u64
+
+/// MySQL Client/Server protocol version 10.
+pub const PROTOCOL_VERSION_V10: u8 = 10u8
+
+/// Common MySQL collation / charset IDs.
+pub const CHARSET_LATIN1_SWEDISH_CI: u16 = 8u16
+pub const CHARSET_UTF8_GENERAL_CI: u16 = 33u16
+pub const CHARSET_UTF8MB4_GENERAL_CI: u16 = 45u16
+pub const CHARSET_BINARY: u16 = 63u16
+pub const CHARSET_UTF8MB4_0900_AI_CI: u16 = 255u16
+
+/// NULL-bitmap bit offset for server-side Binary Protocol ResultSet rows.
+pub const SERVER_NULL_BITMAP_OFFSET: u64 = 2u64
+
+/// NULL-bitmap bit offset for client-side `COM_STMT_EXECUTE` parameter bitmaps.
+pub const CLIENT_NULL_BITMAP_OFFSET: u64 = 0u64
+
+// ---------------------------------------------------------------------------
+// Zero-copy Span
+// ---------------------------------------------------------------------------
+
+/// Byte offset and length inside a caller-owned `[u8]` wire buffer.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub len: u64
+}
+
+/// Empty span at offset 0.
+@inline(always)
+pub fn Span.empty() -> Span {
+    Span { start: 0u64, len: 0u64 }
+}
+
+/// Construct a span from start offset and length.
+@inline(always)
+pub fn Span.new(start: u64, len: u64) -> Span {
+    Span { start, len }
+}
+
+/// Exclusive end offset (`start + len`).
+@inline(always)
+@overflow(wrap)
+pub fn Span.end(s: Span) -> u64 {
+    s.start + s.len
+}
+
+/// True when `len == 0`.
+@inline(always)
+pub fn Span.is_empty(s: Span) -> bool {
+    s.len == 0u64
+}
+
+/// Borrow the referenced byte slice from `src`.
+@inline(always)
+pub fn Span.slice(s: Span, src: [u8]) -> [u8] {
+    src[s.start..s.start + s.len]
+}
+
+/// Copy the referenced bytes out of `src` into a fresh `Vec<u8>`.
+pub fn Span.to_vec(s: Span, src: [u8]) -> Vec<u8> {
+    let view: [u8] = src[s.start..s.start + s.len]
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len)
+    let i: u64 = 0u64
+    while i < s.len {
+        out.push(view[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Validate UTF-8 and copy the referenced bytes out of `src` into an owned `str`.
+pub fn Span.to_str(s: Span, src: [u8]) -> str fails { MysqlError } {
+    let view: [u8] = src[s.start..s.start + s.len]
+    std.text.from_utf8_slice(view) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: s.start },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CapabilityFlags (u64: lower 32 bits = MySQL standard, upper 32 bits = MariaDB ext)
+// ---------------------------------------------------------------------------
+
+/// Client / server capability bitmask (`u64`: bits `0..32` hold standard MySQL
+/// capabilities; bits `32..64` hold MariaDB extended capabilities).
+@derive(Copy, Eq, Show)
+pub struct CapabilityFlags {
+    pub bits: u64
+}
+
+// Standard MySQL 8.0 capability bits (bits 0..31)
+pub const CLIENT_LONG_PASSWORD: u64                  = 0x0000_0001u64
+pub const CLIENT_FOUND_ROWS: u64                     = 0x0000_0002u64
+pub const CLIENT_LONG_FLAG: u64                      = 0x0000_0004u64
+pub const CLIENT_CONNECT_WITH_DB: u64                = 0x0000_0008u64
+pub const CLIENT_NO_SCHEMA: u64                      = 0x0000_0010u64
+pub const CLIENT_COMPRESS: u64                       = 0x0000_0020u64
+pub const CLIENT_ODBC: u64                           = 0x0000_0040u64
+pub const CLIENT_LOCAL_FILES: u64                    = 0x0000_0080u64
+pub const CLIENT_IGNORE_SPACE: u64                   = 0x0000_0100u64
+pub const CLIENT_PROTOCOL_41: u64                    = 0x0000_0200u64
+pub const CLIENT_INTERACTIVE: u64                    = 0x0000_0400u64
+pub const CLIENT_SSL: u64                            = 0x0000_0800u64
+pub const CLIENT_IGNORE_SIGPIPE: u64                 = 0x0000_1000u64
+pub const CLIENT_TRANSACTIONS: u64                   = 0x0000_2000u64
+pub const CLIENT_RESERVED: u64                       = 0x0000_4000u64
+pub const CLIENT_SECURE_CONNECTION: u64              = 0x0000_8000u64
+pub const CLIENT_MULTI_STATEMENTS: u64               = 0x0001_0000u64
+pub const CLIENT_MULTI_RESULTS: u64                  = 0x0002_0000u64
+pub const CLIENT_PS_MULTI_RESULTS: u64               = 0x0004_0000u64
+pub const CLIENT_PLUGIN_AUTH: u64                    = 0x0008_0000u64
+pub const CLIENT_CONNECT_ATTRS: u64                  = 0x0010_0000u64
+pub const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u64 = 0x0020_0000u64
+pub const CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS: u64   = 0x0040_0000u64
+pub const CLIENT_SESSION_TRACK: u64                  = 0x0080_0000u64
+pub const CLIENT_DEPRECATE_EOF: u64                  = 0x0100_0000u64
+pub const CLIENT_OPTIONAL_RESULTSET_METADATA: u64    = 0x0200_0000u64
+pub const CLIENT_ZSTD_COMPRESSION_ALGORITHM: u64     = 0x0400_0000u64
+pub const CLIENT_QUERY_ATTRIBUTES: u64               = 0x0800_0000u64
+pub const MULTI_FACTOR_AUTHENTICATION: u64           = 0x1000_0000u64
+pub const CLIENT_PROGRESS_OBSOLETE: u64              = 0x2000_0000u64
+pub const CLIENT_SSL_VERIFY_SERVER_CERT: u64         = 0x4000_0000u64
+pub const CLIENT_REMEMBER_OPTIONS: u64               = 0x8000_0000u64
+
+// MariaDB extended capability bits (stored in bits 32..63)
+pub const MARIADB_CLIENT_PROGRESS: u64               = 0x0000_0001_0000_0000u64
+pub const MARIADB_CLIENT_RESERVED_1: u64             = 0x0000_0002_0000_0000u64
+pub const MARIADB_CLIENT_STMT_BULK_OPERATIONS: u64   = 0x0000_0004_0000_0000u64
+pub const MARIADB_CLIENT_EXTENDED_METADATA: u64      = 0x0000_0008_0000_0000u64
+pub const MARIADB_CLIENT_CACHE_METADATA: u64         = 0x0000_0010_0000_0000u64
+pub const MARIADB_CLIENT_BULK_UNIT_RESULTS: u64      = 0x0000_0020_0000_0000u64
+
+@inline(always)
+pub fn CapabilityFlags.empty() -> CapabilityFlags {
+    CapabilityFlags { bits: 0u64 }
+}
+
+@inline(always)
+pub fn CapabilityFlags.from_bits(bits: u64) -> CapabilityFlags {
+    CapabilityFlags { bits }
+}
+
+@inline(always)
+pub fn CapabilityFlags.from_u32(low: u32) -> CapabilityFlags {
+    CapabilityFlags { bits: low.to_u64() }
+}
+
+/// Assemble capability flags from handshake lower 16 bits, upper 16 bits, and MariaDB ext 32 bits.
+@inline(always)
+pub fn CapabilityFlags.from_parts(lower: u16, upper: u16, mariadb_ext: u32) -> CapabilityFlags {
+    let bits: u64 = lower.to_u64() | (upper.to_u64() << 16u64) | (mariadb_ext.to_u64() << 32u64)
+    CapabilityFlags { bits }
+}
+
+@inline(always)
+pub fn CapabilityFlags.to_u32(c: CapabilityFlags) -> u32 {
+    (c.bits & 0xFFFF_FFFFu64).to_u32()
+}
+
+@inline(always)
+pub fn CapabilityFlags.lower_u16(c: CapabilityFlags) -> u16 {
+    (c.bits & 0xFFFFu64).to_u16()
+}
+
+@inline(always)
+pub fn CapabilityFlags.upper_u16(c: CapabilityFlags) -> u16 {
+    ((c.bits >> 16u64) & 0xFFFFu64).to_u16()
+}
+
+@inline(always)
+pub fn CapabilityFlags.mariadb_ext_u32(c: CapabilityFlags) -> u32 {
+    (c.bits >> 32u64).to_u32()
+}
+
+@inline(always)
+pub fn CapabilityFlags.contains(c: CapabilityFlags, mask: u64) -> bool {
+    (c.bits & mask) == mask
+}
+
+@inline(always)
+pub fn CapabilityFlags.has_any(c: CapabilityFlags, mask: u64) -> bool {
+    (c.bits & mask) != 0u64
+}
+
+@inline(always)
+pub fn CapabilityFlags.union(c: CapabilityFlags, other: CapabilityFlags) -> CapabilityFlags {
+    CapabilityFlags { bits: c.bits | other.bits }
+}
+
+@inline(always)
+pub fn CapabilityFlags.with_flag(c: CapabilityFlags, mask: u64) -> CapabilityFlags {
+    CapabilityFlags { bits: c.bits | mask }
+}
+
+@inline(always)
+pub fn CapabilityFlags.without_flag(c: CapabilityFlags, mask: u64) -> CapabilityFlags {
+    CapabilityFlags { bits: c.bits & (mask ^ 0xFFFF_FFFF_FFFF_FFFFu64) }
+}
+
+@inline(always)
+pub fn CapabilityFlags.is_empty(c: CapabilityFlags) -> bool {
+    c.bits == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// StatusFlags (u16)
+// ---------------------------------------------------------------------------
+
+/// MySQL server status bitmask (`u16`).
+@derive(Copy, Eq, Show)
+pub struct StatusFlags {
+    pub bits: u16
+}
+
+pub const SERVER_STATUS_IN_TRANS: u16             = 0x0001u16
+pub const SERVER_STATUS_AUTOCOMMIT: u16           = 0x0002u16
+pub const SERVER_MORE_RESULTS_EXISTS: u16         = 0x0008u16
+pub const SERVER_STATUS_NO_GOOD_INDEX_USED: u16   = 0x0010u16
+pub const SERVER_STATUS_NO_INDEX_USED: u16        = 0x0020u16
+pub const SERVER_STATUS_CURSOR_EXISTS: u16        = 0x0040u16
+pub const SERVER_STATUS_LAST_ROW_SENT: u16        = 0x0080u16
+pub const SERVER_STATUS_DB_DROPPED: u16           = 0x0100u16
+pub const SERVER_STATUS_NO_BACKSLASH_ESCAPES: u16 = 0x0200u16
+pub const SERVER_STATUS_METADATA_CHANGED: u16     = 0x0400u16
+pub const SERVER_QUERY_WAS_SLOW: u16              = 0x0800u16
+pub const SERVER_PS_OUT_PARAMS: u16               = 0x1000u16
+pub const SERVER_STATUS_IN_TRANS_READONLY: u16    = 0x2000u16
+pub const SERVER_SESSION_STATE_CHANGED: u16       = 0x4000u16
+pub const SERVER_STATUS_ANSI_QUOTES: u16          = 0x8000u16
+
+@inline(always)
+pub fn StatusFlags.empty() -> StatusFlags {
+    StatusFlags { bits: 0u16 }
+}
+
+@inline(always)
+pub fn StatusFlags.from_bits(bits: u16) -> StatusFlags {
+    StatusFlags { bits }
+}
+
+@inline(always)
+pub fn StatusFlags.contains(s: StatusFlags, mask: u16) -> bool {
+    (s.bits & mask) == mask
+}
+
+@inline(always)
+pub fn StatusFlags.with_flag(s: StatusFlags, mask: u16) -> StatusFlags {
+    StatusFlags { bits: s.bits | mask }
+}
+
+// ---------------------------------------------------------------------------
+// ColumnFlags (u16)
+// ---------------------------------------------------------------------------
+
+/// MySQL `ColumnDefinition41` flags bitmask (`u16`).
+@derive(Copy, Eq, Show)
+pub struct ColumnFlags {
+    pub bits: u16
+}
+
+pub const NOT_NULL_FLAG: u16         = 0x0001u16
+pub const PRI_KEY_FLAG: u16          = 0x0002u16
+pub const UNIQUE_KEY_FLAG: u16       = 0x0004u16
+pub const MULTIPLE_KEY_FLAG: u16     = 0x0008u16
+pub const BLOB_FLAG: u16             = 0x0010u16
+pub const UNSIGNED_FLAG: u16         = 0x0020u16
+pub const ZEROFILL_FLAG: u16         = 0x0040u16
+pub const BINARY_FLAG: u16           = 0x0080u16
+pub const ENUM_FLAG: u16             = 0x0100u16
+pub const AUTO_INCREMENT_FLAG: u16   = 0x0200u16
+pub const TIMESTAMP_FLAG: u16        = 0x0400u16
+pub const SET_FLAG: u16              = 0x0800u16
+pub const NO_DEFAULT_VALUE_FLAG: u16 = 0x1000u16
+pub const ON_UPDATE_NOW_FLAG: u16    = 0x2000u16
+pub const PART_KEY_FLAG: u16         = 0x4000u16
+pub const NUM_FLAG: u16              = 0x8000u16
+
+@inline(always)
+pub fn ColumnFlags.empty() -> ColumnFlags {
+    ColumnFlags { bits: 0u16 }
+}
+
+@inline(always)
+pub fn ColumnFlags.from_bits(bits: u16) -> ColumnFlags {
+    ColumnFlags { bits }
+}
+
+@inline(always)
+pub fn ColumnFlags.contains(f: ColumnFlags, mask: u16) -> bool {
+    (f.bits & mask) == mask
+}
+
+@inline(always)
+pub fn ColumnFlags.is_unsigned(f: ColumnFlags) -> bool {
+    (f.bits & UNSIGNED_FLAG) != 0u16
+}
+
+@inline(always)
+pub fn ColumnFlags.is_not_null(f: ColumnFlags) -> bool {
+    (f.bits & NOT_NULL_FLAG) != 0u16
+}
+
+@inline(always)
+pub fn ColumnFlags.is_binary(f: ColumnFlags) -> bool {
+    (f.bits & BINARY_FLAG) != 0u16
+}
+
+// ---------------------------------------------------------------------------
+// ColumnType (all 34 MySQL 8.0 / 8.4 / MariaDB column types)
+// ---------------------------------------------------------------------------
+
+/// Wire field/column type discriminator (`MYSQL_TYPE_*`).
+@derive(Copy, Eq, Show)
+pub enum ColumnType {
+    Decimal
+    Tiny
+    Short
+    Long
+    Float
+    Double
+    Null
+    Timestamp
+    LongLong
+    Int24
+    Date
+    Time
+    Datetime
+    Year
+    NewDate
+    Varchar
+    Bit
+    Timestamp2
+    Datetime2
+    Time2
+    TypedArray
+    Vector
+    Unknown
+    Json
+    NewDecimal
+    Enum
+    Set
+    TinyBlob
+    MediumBlob
+    LongBlob
+    Blob
+    VarString
+    String
+    Geometry
+}
+
+/// Decode a `ColumnType` from its 1-byte MySQL wire code.
+@inline
+pub fn ColumnType.from_u8(raw: u8) -> ColumnType fails { MysqlError } {
+    match raw {
+        0x00u8 => .Decimal,
+        0x01u8 => .Tiny,
+        0x02u8 => .Short,
+        0x03u8 => .Long,
+        0x04u8 => .Float,
+        0x05u8 => .Double,
+        0x06u8 => .Null,
+        0x07u8 => .Timestamp,
+        0x08u8 => .LongLong,
+        0x09u8 => .Int24,
+        0x0Au8 => .Date,
+        0x0Bu8 => .Time,
+        0x0Cu8 => .Datetime,
+        0x0Du8 => .Year,
+        0x0Eu8 => .NewDate,
+        0x0Fu8 => .Varchar,
+        0x10u8 => .Bit,
+        0x11u8 => .Timestamp2,
+        0x12u8 => .Datetime2,
+        0x13u8 => .Time2,
+        0x14u8 => .TypedArray,
+        0xF2u8 => .Vector,
+        0xF3u8 => .Unknown,
+        0xF5u8 => .Json,
+        0xF6u8 => .NewDecimal,
+        0xF7u8 => .Enum,
+        0xF8u8 => .Set,
+        0xF9u8 => .TinyBlob,
+        0xFAu8 => .MediumBlob,
+        0xFBu8 => .LongBlob,
+        0xFCu8 => .Blob,
+        0xFDu8 => .VarString,
+        0xFEu8 => .String,
+        0xFFu8 => .Geometry,
+        _ => fail .InvalidColumnType { raw },
+    }
+}
+
+/// Encode a `ColumnType` to its 1-byte MySQL wire code.
+@inline(always)
+pub fn ColumnType.to_u8(t: ColumnType) -> u8 {
+    match t {
+        .Decimal => 0x00u8,
+        .Tiny => 0x01u8,
+        .Short => 0x02u8,
+        .Long => 0x03u8,
+        .Float => 0x04u8,
+        .Double => 0x05u8,
+        .Null => 0x06u8,
+        .Timestamp => 0x07u8,
+        .LongLong => 0x08u8,
+        .Int24 => 0x09u8,
+        .Date => 0x0Au8,
+        .Time => 0x0Bu8,
+        .Datetime => 0x0Cu8,
+        .Year => 0x0Du8,
+        .NewDate => 0x0Eu8,
+        .Varchar => 0x0Fu8,
+        .Bit => 0x10u8,
+        .Timestamp2 => 0x11u8,
+        .Datetime2 => 0x12u8,
+        .Time2 => 0x13u8,
+        .TypedArray => 0x14u8,
+        .Vector => 0xF2u8,
+        .Unknown => 0xF3u8,
+        .Json => 0xF5u8,
+        .NewDecimal => 0xF6u8,
+        .Enum => 0xF7u8,
+        .Set => 0xF8u8,
+        .TinyBlob => 0xF9u8,
+        .MediumBlob => 0xFAu8,
+        .LongBlob => 0xFBu8,
+        .Blob => 0xFCu8,
+        .VarString => 0xFDu8,
+        .String => 0xFEu8,
+        .Geometry => 0xFFu8,
+    }
+}
+
+/// True for numeric MySQL column types (including `Year` and decimal types).
+@inline(always)
+pub fn ColumnType.is_numeric(t: ColumnType) -> bool {
+    t is .Tiny | .Short | .Int24 | .Long | .LongLong | .Decimal | .NewDecimal | .Float | .Double | .Year
+}
+
+/// True for column types transmitted as length-encoded byte strings in Binary Protocol.
+@inline(always)
+pub fn ColumnType.is_lenenc_bytes(t: ColumnType) -> bool {
+    t is .String
+        | .VarString
+        | .Varchar
+        | .Blob
+        | .TinyBlob
+        | .MediumBlob
+        | .LongBlob
+        | .Decimal
+        | .NewDecimal
+        | .Json
+        | .Bit
+        | .Enum
+        | .Set
+        | .Geometry
+        | .Vector
+}
+
+// ---------------------------------------------------------------------------
+// Command, CursorType, SessionStateType
+// ---------------------------------------------------------------------------
+
+/// MySQL client-to-server command byte (`COM_*`).
+@derive(Copy, Eq, Show)
+pub enum Command {
+    ComSleep
+    ComQuit
+    ComInitDb
+    ComQuery
+    ComFieldList
+    ComCreateDb
+    ComDropDb
+    ComRefresh
+    ComDeprecated1
+    ComStatistics
+    ComProcessInfo
+    ComConnect
+    ComProcessKill
+    ComDebug
+    ComPing
+    ComTime
+    ComDelayedInsert
+    ComChangeUser
+    ComBinlogDump
+    ComTableDump
+    ComConnectOut
+    ComRegisterSlave
+    ComStmtPrepare
+    ComStmtExecute
+    ComStmtSendLongData
+    ComStmtClose
+    ComStmtReset
+    ComSetOption
+    ComStmtFetch
+    ComDaemon
+    ComBinlogDumpGtid
+    ComResetConnection
+    ComStmtBulkExecute
+}
+
+@inline
+pub fn Command.from_u8(raw: u8) -> Command fails { MysqlError } {
+    match raw {
+        0x00u8 => .ComSleep,
+        0x01u8 => .ComQuit,
+        0x02u8 => .ComInitDb,
+        0x03u8 => .ComQuery,
+        0x04u8 => .ComFieldList,
+        0x05u8 => .ComCreateDb,
+        0x06u8 => .ComDropDb,
+        0x07u8 => .ComRefresh,
+        0x08u8 => .ComDeprecated1,
+        0x09u8 => .ComStatistics,
+        0x0Au8 => .ComProcessInfo,
+        0x0Bu8 => .ComConnect,
+        0x0Cu8 => .ComProcessKill,
+        0x0Du8 => .ComDebug,
+        0x0Eu8 => .ComPing,
+        0x0Fu8 => .ComTime,
+        0x10u8 => .ComDelayedInsert,
+        0x11u8 => .ComChangeUser,
+        0x12u8 => .ComBinlogDump,
+        0x13u8 => .ComTableDump,
+        0x14u8 => .ComConnectOut,
+        0x15u8 => .ComRegisterSlave,
+        0x16u8 => .ComStmtPrepare,
+        0x17u8 => .ComStmtExecute,
+        0x18u8 => .ComStmtSendLongData,
+        0x19u8 => .ComStmtClose,
+        0x1Au8 => .ComStmtReset,
+        0x1Bu8 => .ComSetOption,
+        0x1Cu8 => .ComStmtFetch,
+        0x1Du8 => .ComDaemon,
+        0x1Eu8 => .ComBinlogDumpGtid,
+        0x1Fu8 => .ComResetConnection,
+        0xFAu8 => .ComStmtBulkExecute,
+        _ => fail .InvalidCommand { raw },
+    }
+}
+
+@inline(always)
+pub fn Command.to_u8(c: Command) -> u8 {
+    match c {
+        .ComSleep => 0x00u8,
+        .ComQuit => 0x01u8,
+        .ComInitDb => 0x02u8,
+        .ComQuery => 0x03u8,
+        .ComFieldList => 0x04u8,
+        .ComCreateDb => 0x05u8,
+        .ComDropDb => 0x06u8,
+        .ComRefresh => 0x07u8,
+        .ComDeprecated1 => 0x08u8,
+        .ComStatistics => 0x09u8,
+        .ComProcessInfo => 0x0Au8,
+        .ComConnect => 0x0Bu8,
+        .ComProcessKill => 0x0Cu8,
+        .ComDebug => 0x0Du8,
+        .ComPing => 0x0Eu8,
+        .ComTime => 0x0Fu8,
+        .ComDelayedInsert => 0x10u8,
+        .ComChangeUser => 0x11u8,
+        .ComBinlogDump => 0x12u8,
+        .ComTableDump => 0x13u8,
+        .ComConnectOut => 0x14u8,
+        .ComRegisterSlave => 0x15u8,
+        .ComStmtPrepare => 0x16u8,
+        .ComStmtExecute => 0x17u8,
+        .ComStmtSendLongData => 0x18u8,
+        .ComStmtClose => 0x19u8,
+        .ComStmtReset => 0x1Au8,
+        .ComSetOption => 0x1Bu8,
+        .ComStmtFetch => 0x1Cu8,
+        .ComDaemon => 0x1Du8,
+        .ComBinlogDumpGtid => 0x1Eu8,
+        .ComResetConnection => 0x1Fu8,
+        .ComStmtBulkExecute => 0xFAu8,
+    }
+}
+
+/// Cursor flag bitmask used in `COM_STMT_EXECUTE`.
+@derive(Copy, Eq, Show)
+pub struct CursorType {
+    pub bits: u8
+}
+
+pub const CURSOR_TYPE_NO_CURSOR: u8         = 0x00u8
+pub const CURSOR_TYPE_READ_ONLY: u8         = 0x01u8
+pub const CURSOR_TYPE_FOR_UPDATE: u8        = 0x02u8
+pub const CURSOR_TYPE_SCROLLABLE: u8        = 0x04u8
+pub const PARAMETER_COUNT_AVAILABLE: u8     = 0x08u8
+
+@inline(always)
+pub fn CursorType.none() -> CursorType {
+    CursorType { bits: 0u8 }
+}
+
+@inline(always)
+pub fn CursorType.from_bits(bits: u8) -> CursorType {
+    CursorType { bits }
+}
+
+@inline(always)
+pub fn CursorType.contains(c: CursorType, mask: u8) -> bool {
+    (c.bits & mask) == mask
+}
+
+/// Session state change tracker type inside `OK` packets when `CLIENT_SESSION_TRACK` is negotiated.
+@derive(Copy, Eq, Show)
+pub enum SessionStateType {
+    SystemVariables
+    Schema
+    StateChange
+    Gtids
+    TransactionCharacteristics
+    TransactionState
+}
+
+@inline
+pub fn SessionStateType.from_u8(raw: u8) -> SessionStateType fails { MysqlError } {
+    match raw {
+        0x00u8 => .SystemVariables,
+        0x01u8 => .Schema,
+        0x02u8 => .StateChange,
+        0x03u8 => .Gtids,
+        0x04u8 => .TransactionCharacteristics,
+        0x05u8 => .TransactionState,
+        _ => fail .InvalidSessionStateType { raw },
+    }
+}
+
+@inline(always)
+pub fn SessionStateType.to_u8(t: SessionStateType) -> u8 {
+    match t {
+        .SystemVariables => 0x00u8,
+        .Schema => 0x01u8,
+        .StateChange => 0x02u8,
+        .Gtids => 0x03u8,
+        .TransactionCharacteristics => 0x04u8,
+        .TransactionState => 0x05u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Temporal value types (DATE / DATETIME / TIMESTAMP / TIME)
+// ---------------------------------------------------------------------------
+
+/// MySQL binary `DATE`, `DATETIME`, or `TIMESTAMP` value.
+@derive(Copy, Eq, Show)
+pub struct MysqlDateTime {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    pub microsecond: u32
+}
+
+/// Zero date/datetime (`0000-00-00 00:00:00.000000`, wire length 0).
+@inline(always)
+pub fn MysqlDateTime.zero() -> MysqlDateTime {
+    MysqlDateTime {
+        year: 0u16,
+        month: 0u8,
+        day: 0u8,
+        hour: 0u8,
+        minute: 0u8,
+        second: 0u8,
+        microsecond: 0u32,
+    }
+}
+
+/// Date-only constructor (wire length 4, or 0 if all fields are zero).
+@inline(always)
+pub fn MysqlDateTime.date(year: u16, month: u8, day: u8) -> MysqlDateTime {
+    MysqlDateTime {
+        year,
+        month,
+        day,
+        hour: 0u8,
+        minute: 0u8,
+        second: 0u8,
+        microsecond: 0u32,
+    }
+}
+
+/// Full date+time+microsecond constructor.
+@inline(always)
+pub fn MysqlDateTime.new(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    microsecond: u32,
+) -> MysqlDateTime {
+    MysqlDateTime { year, month, day, hour, minute, second, microsecond }
+}
+
+/// Canonical MySQL binary payload length (`0`, `4`, `7`, or `11`), excluding the 1-byte length prefix.
+@inline(always)
+pub fn MysqlDateTime.wire_payload_len(d: MysqlDateTime) -> u8 {
+    if d.microsecond != 0u32 {
+        11u8
+    } else if d.hour != 0u8 || d.minute != 0u8 || d.second != 0u8 {
+        7u8
+    } else if d.year != 0u16 || d.month != 0u8 || d.day != 0u8 {
+        4u8
+    } else {
+        0u8
+    }
+}
+
+/// MySQL binary `TIME` duration value (signed, supporting multi-day intervals and microseconds).
+@derive(Copy, Eq, Show)
+pub struct MysqlTime {
+    pub is_negative: bool
+    pub days: u32
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    pub microsecond: u32
+}
+
+/// Zero duration (`00:00:00`, wire length 0).
+@inline(always)
+pub fn MysqlTime.zero() -> MysqlTime {
+    MysqlTime {
+        is_negative: false,
+        days: 0u32,
+        hour: 0u8,
+        minute: 0u8,
+        second: 0u8,
+        microsecond: 0u32,
+    }
+}
+
+/// Construct a `MysqlTime` duration.
+@inline(always)
+pub fn MysqlTime.new(
+    is_negative: bool,
+    days: u32,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    microsecond: u32,
+) -> MysqlTime {
+    MysqlTime { is_negative, days, hour, minute, second, microsecond }
+}
+
+/// Canonical MySQL binary payload length (`0`, `8`, or `12`), excluding the 1-byte length prefix.
+@inline(always)
+pub fn MysqlTime.wire_payload_len(t: MysqlTime) -> u8 {
+    if t.microsecond != 0u32 {
+        12u8
+    } else if t.days != 0u32 || t.hour != 0u8 || t.minute != 0u8 || t.second != 0u8 {
+        8u8
+    } else {
+        0u8
+    }
+}
