@@ -24,3 +24,6 @@
 - `resultset.blood` (826 LOC, 15 pub fn, 8 pub types)
 - `types.blood` (773 LOC, 0 pub fn, 94 pub types)
 - `wire.blood` (798 LOC, 9 pub fn, 5 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
