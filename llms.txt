@@ -1,0 +1,26 @@
+# mysql-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) sans-I/O MySQL/MariaDB client-server binary & text wire codec: HandshakeV10, OK/ERR/EOF, ColumnDefinition41, zero-alloc Binary & Text ResultSets
+
+- Version: v0.1.0
+- Package name: mysql_wire
+- Install: `blood pkg add github:Blood-Libs/mysql-wire@v0.1.0 --name mysql_wire`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/mysql-wire
+- Docs: https://blood-libs.github.io/mysql-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.141 ms vs Rust 0.186 ms (1.32x Rust/Blood)
+- WASM32: Blood 0.145 ms vs Rust 0.276 ms
+- Native ELF: Blood 156.8 KiB vs Rust 327.8 KiB (-52%)
+- Peak RSS: Blood 1864 KiB vs Rust 2244 KiB (-17%)
+
+## Modules (5 source files, 5009 LOC, 31 pub fn)
+- `error.blood` (54 LOC, 0 pub fn, 1 pub types)
+- `packets.blood` (1115 LOC, 7 pub fn, 24 pub types)
+- `resultset.blood` (826 LOC, 15 pub fn, 8 pub types)
+- `types.blood` (773 LOC, 0 pub fn, 94 pub types)
+- `wire.blood` (798 LOC, 9 pub fn, 5 pub types)
